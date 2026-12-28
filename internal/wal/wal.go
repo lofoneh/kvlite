@@ -5,8 +5,10 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -78,7 +80,39 @@ func (w *WAL) Write(record *Record) error {
 	return nil
 }
 
-// Replay reads all records from the WAL and calls the provided function for each
+// readRecords decodes records from r and passes each one to fn. It returns the
+// number of bytes taken up by complete lines, and whether more data follows.
+//
+// Every record is written with a trailing '\n', so data after the last one is
+// a write that a crash cut short. That is expected and reported through torn;
+// a complete line that doesn't decode is corruption and returns an error.
+func readRecords(r io.Reader, fn func(*Record) error) (complete int64, torn bool, err error) {
+	reader := bufio.NewReaderSize(r, 64*1024)
+	for lineNum := 1; ; lineNum++ {
+		line, err := reader.ReadString('\n')
+		if err == io.EOF {
+			return complete, line != "", nil
+		}
+		if err != nil {
+			return complete, false, fmt.Errorf("error reading WAL: %w", err)
+		}
+
+		if strings.TrimSpace(line) != "" {
+			record, err := Decode(line)
+			if err != nil {
+				return complete, false, fmt.Errorf("failed to decode record at line %d: %w", lineNum, err)
+			}
+			if err := fn(record); err != nil {
+				return complete, false, fmt.Errorf("failed to apply record at line %d: %w", lineNum, err)
+			}
+		}
+		complete += int64(len(line))
+	}
+}
+
+// Replay reads all records from the WAL and calls the provided function for each.
+// An incomplete final record is removed from the file, so later appends start
+// on a clean line.
 func (w *WAL) Replay(fn func(*Record) error) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -92,36 +126,18 @@ func (w *WAL) Replay(fn func(*Record) error) error {
 		}
 		return fmt.Errorf("failed to open WAL for replay: %w", err)
 	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	lineNum := 0
-
-	for scanner.Scan() {
-		lineNum++
-		line := scanner.Text()
-
-		// Skip empty lines
-		if line == "" {
-			continue
-		}
-
-		// Decode record
-		record, err := Decode(line)
-		if err != nil {
-			return fmt.Errorf("failed to decode record at line %d: %w", lineNum, err)
-		}
-
-		// Apply record
-		if err := fn(record); err != nil {
-			return fmt.Errorf("failed to apply record at line %d: %w", lineNum, err)
-		}
+	complete, torn, err := readRecords(file, fn)
+	file.Close()
+	if err != nil {
+		return err
 	}
 
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("error reading WAL: %w", err)
+	if torn {
+		log.Printf("WAL ends in an incomplete record (interrupted write); truncating to %d bytes", complete)
+		if err := os.Truncate(w.path, complete); err != nil {
+			return fmt.Errorf("failed to remove incomplete WAL record: %w", err)
+		}
 	}
-
 	return nil
 }
 
@@ -203,28 +219,12 @@ func ReadAll(path string) ([]*Record, error) {
 	defer file.Close()
 
 	var records []*Record
-	scanner := bufio.NewScanner(file)
-	lineNum := 0
-
-	for scanner.Scan() {
-		lineNum++
-		line := scanner.Text()
-
-		if line == "" {
-			continue
-		}
-
-		record, err := Decode(line)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode record at line %d: %w", lineNum, err)
-		}
-
-		records = append(records, record)
+	_, _, err = readRecords(file, func(r *Record) error {
+		records = append(records, r)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	if err := scanner.Err(); err != nil && err != io.EOF {
-		return nil, fmt.Errorf("error reading WAL: %w", err)
-	}
-
 	return records, nil
 }

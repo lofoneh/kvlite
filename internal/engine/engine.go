@@ -154,16 +154,11 @@ func (e *Engine) recover(path string) error {
 		now := time.Now().UnixNano()
 		skipped := 0
 		for key, entry := range snap.Data {
-			if entry.ExpiresAt == 0 {
-				e.store.Set(key, entry.Value)
-				continue
-			}
-			remaining := entry.ExpiresAt - now
-			if remaining <= 0 {
+			if entry.ExpiresAt != 0 && entry.ExpiresAt <= now {
 				skipped++
 				continue
 			}
-			e.store.SetWithTTL(key, entry.Value, time.Duration(remaining))
+			e.store.SetWithExpiry(key, entry.Value, entry.ExpiresAt)
 		}
 		log.Printf("Snapshot loaded: %d keys (%d expired and skipped)", snap.KeyCount-skipped, skipped)
 	} else {
@@ -176,14 +171,12 @@ func (e *Engine) recover(path string) error {
 	err = e.wal.Replay(func(record *wal.Record) error {
 		switch record.Op {
 		case wal.OpSet:
-			if record.ExpiresAt == 0 {
-				e.store.Set(record.Key, record.Value)
+			if record.ExpiresAt != 0 && record.ExpiresAt <= time.Now().UnixNano() {
+				// Already expired. Delete rather than skip: this record replaced
+				// any earlier value, which must not become visible again.
+				e.store.Delete(record.Key)
 			} else {
-				remaining := record.ExpiresAt - time.Now().UnixNano()
-				if remaining > 0 {
-					e.store.SetWithTTL(record.Key, record.Value, time.Duration(remaining))
-				}
-				// already expired: skip (consistent with lazy expiration semantics)
+				e.store.SetWithExpiry(record.Key, record.Value, record.ExpiresAt)
 			}
 		case wal.OpDelete:
 			e.store.Delete(record.Key)
@@ -206,9 +199,28 @@ func (e *Engine) recover(path string) error {
 	return nil
 }
 
-// Set stores a key-value pair and writes to WAL.
-// Holds the engine write lock so the WAL append + store update are atomic
-// with respect to compaction.
+// put logs the full state of a key to the WAL, then applies it to the store.
+// expiresAt is Unix nanoseconds, 0 means no TTL. The caller must hold e.mu, so
+// the two steps are atomic with respect to other writes and compaction.
+func (e *Engine) put(key, value string, expiresAt int64) error {
+	record := wal.NewRecordWithExpiry(wal.OpSet, key, value, expiresAt)
+	if err := e.wal.Write(record); err != nil {
+		return fmt.Errorf("failed to write to WAL: %w", err)
+	}
+	e.store.SetWithExpiry(key, value, expiresAt)
+	e.walEntryCount++
+	return nil
+}
+
+// expiryAfter converts a TTL to an absolute expiration; ttl <= 0 means no TTL.
+func expiryAfter(ttl time.Duration) int64 {
+	if ttl <= 0 {
+		return 0
+	}
+	return time.Now().Add(ttl).UnixNano()
+}
+
+// Set stores a key-value pair and writes to WAL. Any existing TTL is removed.
 func (e *Engine) Set(key, value string) error {
 	if e.enableAnalytics && e.analytics != nil {
 		e.analytics.RecordWrite(key)
@@ -218,24 +230,25 @@ func (e *Engine) Set(key, value string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	record := wal.NewRecord(wal.OpSet, key, value)
-	if err := e.wal.Write(record); err != nil {
-		return fmt.Errorf("failed to write to WAL: %w", err)
-	}
-	e.store.Set(key, value)
-	e.walEntryCount++
-	return nil
+	return e.put(key, value, 0)
 }
 
 // Get retrieves a value by key
 func (e *Engine) Get(key string) (string, bool) {
-	// Record analytics
+	value, ok := e.store.Get(key) // Store handles lazy expiration
+
 	if e.enableAnalytics && e.analytics != nil {
-		e.analytics.RecordRead(key)
+		// Per-key stats are kept for existing keys only. Otherwise requests
+		// for random missing keys would grow memory without limit.
+		if ok {
+			e.analytics.RecordRead(key)
+		} else {
+			e.analytics.RecordMiss()
+		}
 		e.trackRequestRate()
 	}
 
-	return e.store.Get(key) // Store handles lazy expiration
+	return value, ok
 }
 
 // SetWithTTL stores a key-value pair with TTL and writes to WAL.
@@ -249,24 +262,28 @@ func (e *Engine) SetWithTTL(key, value string, ttl time.Duration) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	record := wal.NewRecordWithTTL(wal.OpSet, key, value, ttl)
-	if err := e.wal.Write(record); err != nil {
-		return fmt.Errorf("failed to write to WAL: %w", err)
-	}
-	e.store.SetWithTTL(key, value, ttl)
-	e.walEntryCount++
-	return nil
+	return e.put(key, value, expiryAfter(ttl))
 }
 
-// Expire sets TTL on an existing key
-func (e *Engine) Expire(key string, ttl time.Duration) bool {
-	return e.store.Expire(key, ttl)
+// Expire sets the TTL of an existing key and writes to WAL.
+// Returns false if the key doesn't exist.
+func (e *Engine) Expire(key string, ttl time.Duration) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	entry, ok := e.store.GetEntry(key)
+	if !ok {
+		return false, nil
+	}
+	if err := e.put(key, entry.Value, expiryAfter(ttl)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // IncrBy atomically adjusts the integer value of key by delta and returns the
 // new value. Missing keys are treated as 0. Non-integer values return an error.
-// The new value is written to the WAL before the in-memory store is updated.
-// Note: TTL is not preserved (matches prior Set-based behavior).
+// An existing TTL is kept.
 func (e *Engine) IncrBy(key string, delta int64) (int64, error) {
 	if e.enableAnalytics && e.analytics != nil {
 		e.analytics.RecordWrite(key)
@@ -276,29 +293,24 @@ func (e *Engine) IncrBy(key string, delta int64) (int64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	current := int64(0)
+	current, expiresAt := int64(0), int64(0)
 	if entry, ok := e.store.GetEntry(key); ok {
 		parsed, err := strconv.ParseInt(entry.Value, 10, 64)
 		if err != nil {
 			return 0, fmt.Errorf("value is not an integer")
 		}
-		current = parsed
+		current, expiresAt = parsed, entry.ExpiresAt
 	}
 	newVal := current + delta
-	newStr := strconv.FormatInt(newVal, 10)
 
-	record := wal.NewRecord(wal.OpSet, key, newStr)
-	if err := e.wal.Write(record); err != nil {
-		return 0, fmt.Errorf("failed to write to WAL: %w", err)
+	if err := e.put(key, strconv.FormatInt(newVal, 10), expiresAt); err != nil {
+		return 0, err
 	}
-	e.store.Set(key, newStr)
-	e.walEntryCount++
 	return newVal, nil
 }
 
 // Append atomically appends suffix to the value at key and returns the new
-// total length. Missing keys start from "". The result is WAL-logged.
-// Note: TTL is not preserved (matches prior Set-based behavior).
+// total length. Missing keys start from "". An existing TTL is kept.
 func (e *Engine) Append(key, suffix string) (int, error) {
 	if e.enableAnalytics && e.analytics != nil {
 		e.analytics.RecordWrite(key)
@@ -308,24 +320,32 @@ func (e *Engine) Append(key, suffix string) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	current := ""
+	current, expiresAt := "", int64(0)
 	if entry, ok := e.store.GetEntry(key); ok {
-		current = entry.Value
+		current, expiresAt = entry.Value, entry.ExpiresAt
 	}
 	newVal := current + suffix
 
-	record := wal.NewRecord(wal.OpSet, key, newVal)
-	if err := e.wal.Write(record); err != nil {
-		return 0, fmt.Errorf("failed to write to WAL: %w", err)
+	if err := e.put(key, newVal, expiresAt); err != nil {
+		return 0, err
 	}
-	e.store.Set(key, newVal)
-	e.walEntryCount++
 	return len(newVal), nil
 }
 
-// Persist removes TTL from a key
-func (e *Engine) Persist(key string) bool {
-	return e.store.Persist(key)
+// Persist removes the TTL of a key and writes to WAL.
+// Returns false if the key doesn't exist or has no TTL.
+func (e *Engine) Persist(key string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	entry, ok := e.store.GetEntry(key)
+	if !ok || entry.ExpiresAt == 0 {
+		return false, nil
+	}
+	if err := e.put(key, entry.Value, 0); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // TTL returns the remaining time to live for a key
@@ -358,6 +378,9 @@ func (e *Engine) Delete(key string) (bool, error) {
 	}
 	e.store.Delete(key)
 	e.walEntryCount++
+	if e.analytics != nil {
+		e.analytics.RemoveKey(key)
+	}
 	return true, nil
 }
 
@@ -372,6 +395,9 @@ func (e *Engine) Clear() error {
 	}
 	e.store.Clear()
 	e.walEntryCount++
+	if e.analytics != nil {
+		e.analytics.RetainKeys(func(string) bool { return false })
+	}
 	return nil
 }
 
@@ -494,6 +520,15 @@ func (e *Engine) Compact() error {
 		}
 		return true
 	})
+
+	// Drop stats for keys that have expired. A tracked key was written at some
+	// point, so between compactions leftovers are limited by the WAL length.
+	if e.analytics != nil {
+		e.analytics.RetainKeys(func(key string) bool {
+			_, live := data[key]
+			return live
+		})
+	}
 
 	if err := e.snapshotWriter.Create(data); err != nil {
 		return fmt.Errorf("failed to create snapshot: %w", err)

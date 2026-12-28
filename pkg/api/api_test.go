@@ -41,21 +41,7 @@ func setupTestHelper(t *testing.T) *testHelper {
 	}
 
 	server := NewServer(cfg, eng)
-
-	errChan := make(chan error, 1)
-	go func() {
-		if err := server.Start(); err != nil {
-			errChan <- err
-		}
-	}()
-
-	time.Sleep(100 * time.Millisecond)
-
-	select {
-	case err := <-errChan:
-		t.Fatalf("Server failed to start: %v", err)
-	default:
-	}
+	serve(t, server)
 
 	return &testHelper{
 		server: server,
@@ -63,6 +49,16 @@ func setupTestHelper(t *testing.T) *testHelper {
 		addr:   server.Addr(),
 		t:      t,
 	}
+}
+
+// serve starts server in the background. It is ready for connections, and its
+// address is known, when serve returns.
+func serve(tb testing.TB, server *Server) {
+	tb.Helper()
+	if err := server.Listen(); err != nil {
+		tb.Fatalf("Server failed to start: %v", err)
+	}
+	go func() { _ = server.Start() }()
 }
 
 func (h *testHelper) close() {
@@ -819,8 +815,7 @@ func TestServer_MaxConnections(t *testing.T) {
 	})
 
 	server := NewServer(cfg, eng)
-	go func() { _ = server.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	serve(t, server)
 
 	addr := server.Addr()
 
@@ -915,8 +910,7 @@ func BenchmarkServer_SET(b *testing.B) {
 	cfg := &config.Config{Host: "localhost", Port: 0}
 	eng, _ := engine.New(engine.Options{WALPath: tmpDir})
 	server := NewServer(cfg, eng)
-	go func() { _ = server.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	serve(b, server)
 
 	addr := server.Addr()
 
@@ -945,8 +939,7 @@ func BenchmarkServer_GET(b *testing.B) {
 	cfg := &config.Config{Host: "localhost", Port: 0}
 	eng, _ := engine.New(engine.Options{WALPath: tmpDir})
 	server := NewServer(cfg, eng)
-	go func() { _ = server.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	serve(b, server)
 
 	addr := server.Addr()
 

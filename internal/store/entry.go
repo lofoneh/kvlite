@@ -5,7 +5,9 @@ import (
 	"time"
 )
 
-// Entry represents a key-value pair with optional TTL
+// Entry represents a value with optional TTL. Entries are replaced, never
+// modified in place, so a pointer returned by GetEntry is safe to read
+// without holding the store lock.
 type Entry struct {
 	Value     string
 	ExpiresAt int64 // Unix nanoseconds, 0 means no expiration
@@ -16,18 +18,6 @@ func NewEntry(value string) *Entry {
 	return &Entry{
 		Value:     value,
 		ExpiresAt: 0,
-	}
-}
-
-// NewEntryWithTTL creates a new entry with TTL
-func NewEntryWithTTL(value string, ttl time.Duration) *Entry {
-	var expiresAt int64
-	if ttl > 0 {
-		expiresAt = time.Now().Add(ttl).UnixNano()
-	}
-	return &Entry{
-		Value:     value,
-		ExpiresAt: expiresAt,
 	}
 }
 
@@ -52,18 +42,4 @@ func (e *Entry) TTL() time.Duration {
 	}
 
 	return time.Duration(remaining)
-}
-
-// SetExpiration sets the expiration time
-func (e *Entry) SetExpiration(ttl time.Duration) {
-	if ttl > 0 {
-		e.ExpiresAt = time.Now().Add(ttl).UnixNano()
-	} else {
-		e.ExpiresAt = 0
-	}
-}
-
-// RemoveExpiration removes the TTL (makes entry persistent)
-func (e *Entry) RemoveExpiration() {
-	e.ExpiresAt = 0
 }

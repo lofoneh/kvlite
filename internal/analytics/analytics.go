@@ -46,10 +46,10 @@ func (t *Tracker) recordAccess(key string, isWrite bool) {
 	stats, exists := t.stats[key]
 	if !exists {
 		stats = &KeyStats{
-			Key:           key,
-			CreatedAt:     time.Now(),
-			AccessHistory: make([]time.Time, 0, t.maxHistorySize),
-			historyIndex:  0,
+			Key:       key,
+			CreatedAt: time.Now(),
+			// AccessHistory grows as needed: most keys are accessed rarely, and
+			// a full buffer costs 24 bytes per slot.
 		}
 		t.stats[key] = stats
 	}
@@ -78,6 +78,13 @@ func (t *Tracker) RecordRead(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.recordAccess(key, false)
+}
+
+// RecordMiss counts a read of a key that doesn't exist, without tracking the key
+func (t *Tracker) RecordMiss() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.totalReads++
 }
 
 // RecordWrite records a write operation
@@ -277,4 +284,17 @@ func (t *Tracker) RemoveKey(key string) {
 	defer t.mu.Unlock()
 
 	delete(t.stats, key)
+}
+
+// RetainKeys removes statistics for every key that keep returns false for.
+// Global read and write totals are unaffected.
+func (t *Tracker) RetainKeys(keep func(key string) bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	for key := range t.stats {
+		if !keep(key) {
+			delete(t.stats, key)
+		}
+	}
 }
