@@ -10,7 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **New storage format.** Data from 0.5 and 0.6 is imported on the first start,
+  and the old files are kept as a backup. Older versions can't read the new
+  files. See [STORAGE.md](STORAGE.md).
+- Compaction writes the snapshot in the background. Writes used to be blocked
+  until it was finished.
+- `EXPIRE` and `PERSIST` log only the new expiration, not the whole value
+- A clean shutdown flushes the log to disk
+- Only one server can use a data directory at a time
+- `HEALTH` reports `degraded` if the log has stopped accepting writes
 - Building kvlite requires Go 1.27 or later
+
+### Fixed
+- Keys and values that aren't valid UTF-8 being corrupted by compaction
 
 ---
 

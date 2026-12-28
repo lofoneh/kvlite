@@ -3,13 +3,19 @@ package engine
 
 import (
 	"fmt"
+	"io"
+	"iter"
 	"log"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/lofoneh/kvlite/internal/analytics"
+	"github.com/lofoneh/kvlite/internal/fsutil"
+	"github.com/lofoneh/kvlite/internal/legacy"
+	"github.com/lofoneh/kvlite/internal/record"
 	"github.com/lofoneh/kvlite/internal/snapshot"
 	"github.com/lofoneh/kvlite/internal/store"
 	"github.com/lofoneh/kvlite/internal/ttl"
@@ -19,19 +25,22 @@ import (
 // Engine coordinates the in-memory store, WAL, snapshots, TTL, and analytics for persistence.
 //
 // Locking discipline:
-//   - mu (write) is held by every mutating operation (Set/Delete/Clear/SetWithTTL/atomic ops)
-//     for the WAL append + store update + counter bump. This makes each operation atomic with
-//     respect to Compact, which also takes mu (write).
-//   - mu (read) is held only for read-only inspection of compaction state.
+//   - mu is held by every operation that changes data, from reading the current
+//     state until the change is in both the WAL and the store. The order of WAL
+//     records therefore always matches the order the store saw.
 //   - Pure read paths (Get, Keys, Scan, ...) skip mu and rely on store.mu for safety.
+//   - compactMu makes compactions run one at a time. It is taken before mu, and
+//     mu is only held briefly during a compaction, not while writing to disk.
 type Engine struct {
 	store            *store.Store
 	wal              *wal.WAL
-	snapshotWriter   *snapshot.Writer
+	dir              string
+	dirLock          io.Closer
 	ttlManager       *ttl.Manager
 	analytics        *analytics.Tracker
 	scheduler        *analytics.SmartScheduler
-	mu               sync.RWMutex
+	mu               sync.Mutex
+	compactMu        sync.Mutex
 	compactionTicker *time.Ticker
 	stopCompaction   chan struct{}
 	compactionWG     sync.WaitGroup
@@ -39,7 +48,6 @@ type Engine struct {
 	// Compaction thresholds
 	maxWALEntries int64
 	maxWALSize    int64
-	walEntryCount int64 // Track number of entries (guarded by mu)
 
 	// Analytics
 	enableAnalytics bool
@@ -58,8 +66,13 @@ type Options struct {
 	EnableAnalytics    bool          // Enable AI-powered analytics and smart scheduling
 }
 
-// New creates a new Engine and recovers from snapshot + WAL if they exist
+// New creates a new Engine and recovers from snapshot + WAL if they exist.
+// Data files of kvlite 0.5 and 0.6 are imported.
 func New(opts Options) (*Engine, error) {
+	if opts.WALPath == "" {
+		opts.WALPath = "./data"
+	}
+
 	// Set defaults
 	if opts.MaxWALEntries == 0 {
 		opts.MaxWALEntries = 10000 // 10K entries
@@ -86,34 +99,19 @@ func New(opts Options) (*Engine, error) {
 		log.Println("Analytics enabled")
 	}
 
-	// Create WAL
-	w, err := wal.New(wal.Options{
-		Path:     opts.WALPath,
-		SyncMode: opts.SyncMode,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create WAL: %w", err)
+	if err := os.MkdirAll(opts.WALPath, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create data directory: %w", err)
 	}
-
-	// Create snapshot writer
-	sw, err := snapshot.NewWriter(snapshot.Options{
-		Path: opts.WALPath,
-	})
+	lock, err := fsutil.LockDir(opts.WALPath)
 	if err != nil {
-		w.Close()
-		return nil, fmt.Errorf("failed to create snapshot writer: %w", err)
+		return nil, err
 	}
-
-	// Create TTL manager
-	ttlMgr := ttl.NewManager(st, ttl.Options{
-		CheckInterval: opts.TTLCheckInterval,
-	})
 
 	engine := &Engine{
 		store:           st,
-		wal:             w,
-		snapshotWriter:  sw,
-		ttlManager:      ttlMgr,
+		dir:             opts.WALPath,
+		dirLock:         lock,
+		ttlManager:      ttl.NewManager(st, ttl.Options{CheckInterval: opts.TTLCheckInterval}),
 		analytics:       analyticsTracker,
 		scheduler:       smartScheduler,
 		maxWALEntries:   opts.MaxWALEntries,
@@ -123,9 +121,8 @@ func New(opts Options) (*Engine, error) {
 	}
 	engine.lastRateCheckNs.Store(time.Now().UnixNano())
 
-	// Recover from snapshot and WAL
-	if err := engine.recover(opts.WALPath); err != nil {
-		w.Close()
+	if err := engine.recover(opts.SyncMode); err != nil {
+		lock.Close()
 		return nil, fmt.Errorf("failed to recover: %w", err)
 	}
 
@@ -134,68 +131,112 @@ func New(opts Options) (*Engine, error) {
 	engine.compactionWG.Add(1)
 	go engine.compactionLoop()
 
-	ttlMgr.Start()
+	engine.ttlManager.Start()
 
 	return engine, nil
 }
 
-// recover loads snapshot (if exists) and replays WAL
-func (e *Engine) recover(path string) error {
+// recover rebuilds the store from the snapshot and WAL, and opens the WAL
+func (e *Engine) recover(syncMode bool) error {
 	log.Println("Starting recovery...")
 
-	// Step 1: Load snapshot if it exists
-	snap, err := snapshot.Load(path)
+	snap, err := snapshot.Load(e.dir, e.apply)
 	if err != nil {
-		return fmt.Errorf("failed to load snapshot: %w", err)
+		return err
 	}
-
+	firstSeq := uint64(1)
 	if snap != nil {
-		log.Printf("Loading snapshot with %d keys...", snap.KeyCount)
-		now := time.Now().UnixNano()
-		skipped := 0
-		for key, entry := range snap.Data {
-			if entry.ExpiresAt != 0 && entry.ExpiresAt <= now {
-				skipped++
-				continue
-			}
-			e.store.SetWithExpiry(key, entry.Value, entry.ExpiresAt)
-		}
-		log.Printf("Snapshot loaded: %d keys (%d expired and skipped)", snap.KeyCount-skipped, skipped)
+		firstSeq = snap.WALSeq
+		log.Printf("Snapshot loaded: %d keys from %s", snap.Keys, snap.CreatedAt.Format(time.RFC3339))
 	} else {
-		log.Println("No snapshot found, starting fresh")
+		log.Println("No snapshot found")
 	}
 
-	// Step 2: Replay WAL for operations after snapshot
-	log.Println("Replaying WAL...")
-	walCount := 0
-	err = e.wal.Replay(func(record *wal.Record) error {
-		switch record.Op {
-		case wal.OpSet:
-			if record.ExpiresAt != 0 && record.ExpiresAt <= time.Now().UnixNano() {
-				// Already expired. Delete rather than skip: this record replaced
-				// any earlier value, which must not become visible again.
-				e.store.Delete(record.Key)
-			} else {
-				e.store.SetWithExpiry(record.Key, record.Value, record.ExpiresAt)
-			}
-		case wal.OpDelete:
-			e.store.Delete(record.Key)
-		case wal.OpClear:
-			e.store.Clear()
-		default:
-			return fmt.Errorf("unknown operation: %s", record.Op)
-		}
-		walCount++
-		e.walEntryCount++
-		return nil
-	})
+	if err := e.importLegacy(snap); err != nil {
+		return err
+	}
 
+	e.wal, err = wal.Open(wal.Options{Dir: e.dir, FirstSeq: firstSeq, SyncMode: syncMode}, e.apply)
 	if err != nil {
-		return fmt.Errorf("failed to replay WAL: %w", err)
+		return err
 	}
 
-	log.Printf("Recovery complete: %d keys in store, %d WAL entries replayed",
-		e.store.Len(), walCount)
+	// Only now is it known which keys are really expired (see apply)
+	expired := e.store.DeleteExpired()
+
+	log.Printf("Recovery complete: %d keys in store (%d expired), %d WAL entries replayed",
+		e.store.Len(), expired, e.wal.Records())
+	return nil
+}
+
+// importLegacy converts data written by kvlite 0.5 or 0.6. The new snapshot is
+// complete before the old files are touched, and the first WAL segment is only
+// created after they are renamed. An interrupted import is therefore either
+// repeated or finished on the next start.
+func (e *Engine) importLegacy(snap *snapshot.Info) error {
+	found, err := legacy.Exists(e.dir)
+	if err != nil || !found {
+		return err
+	}
+	hasWAL, err := wal.Exists(e.dir)
+	if err != nil {
+		return err
+	}
+
+	interrupted := snap != nil && snap.WALSeq == 1 && !hasWAL
+	if !interrupted {
+		if snap != nil || hasWAL {
+			// Probably an older version was run on imported data
+			return fmt.Errorf("%s has data from both this version (kvlite.snap, kvlite-*.wal) "+
+				"and kvlite 0.6 or older (kvlite.snapshot, kvlite.wal); "+
+				"move the files you don't want to another directory", e.dir)
+		}
+		log.Println("Importing data from an older kvlite version...")
+		if err := legacy.Load(e.dir, e.apply); err != nil {
+			return err
+		}
+		entries := e.store.Entries()
+		if err := e.writeSnapshot(1, entries); err != nil {
+			return err
+		}
+		log.Printf("Imported %d keys", len(entries))
+	}
+	return legacy.Archive(e.dir)
+}
+
+// writeSnapshot saves entries as the state before WAL segment seq
+func (e *Engine) writeSnapshot(seq uint64, entries []store.KeyEntry) error {
+	info := snapshot.Info{WALSeq: seq, Keys: len(entries), CreatedAt: time.Now()}
+	return snapshot.Write(e.dir, info, setOps(entries))
+}
+
+func setOps(entries []store.KeyEntry) iter.Seq[record.Op] {
+	return func(yield func(record.Op) bool) {
+		for _, e := range entries {
+			op := record.Op{Kind: record.Set, Key: e.Key, Value: e.Entry.Value, ExpiresAt: e.Entry.ExpiresAt}
+			if !yield(op) {
+				return
+			}
+		}
+	}
+}
+
+// apply replays one recovered operation. It ignores whether keys have expired:
+// a key that looks expired now may have been alive when a later record extended
+// its TTL. Expired keys are removed once everything has been replayed.
+func (e *Engine) apply(op record.Op) error {
+	switch op.Kind {
+	case record.Set:
+		e.store.SetWithExpiry(op.Key, op.Value, op.ExpiresAt)
+	case record.Delete:
+		e.store.Delete(op.Key)
+	case record.Clear:
+		e.store.Clear()
+	case record.Expire:
+		e.store.SetExpiry(op.Key, op.ExpiresAt)
+	default:
+		return fmt.Errorf("unknown operation: %d", op.Kind)
+	}
 	return nil
 }
 
@@ -203,12 +244,24 @@ func (e *Engine) recover(path string) error {
 // expiresAt is Unix nanoseconds, 0 means no TTL. The caller must hold e.mu, so
 // the two steps are atomic with respect to other writes and compaction.
 func (e *Engine) put(key, value string, expiresAt int64) error {
-	record := wal.NewRecordWithExpiry(wal.OpSet, key, value, expiresAt)
-	if err := e.wal.Write(record); err != nil {
-		return fmt.Errorf("failed to write to WAL: %w", err)
+	op := record.Op{Kind: record.Set, Key: key, Value: value, ExpiresAt: expiresAt}
+	if err := e.wal.Append(op); err != nil {
+		return err
 	}
 	e.store.SetWithExpiry(key, value, expiresAt)
-	e.walEntryCount++
+	return nil
+}
+
+// setExpiry logs and applies a new expiration for a key that was just read as
+// entry. The caller must hold e.mu.
+func (e *Engine) setExpiry(key string, entry *store.Entry, expiresAt int64) error {
+	op := record.Op{Kind: record.Expire, Key: key, ExpiresAt: expiresAt}
+	if err := e.wal.Append(op); err != nil {
+		return err
+	}
+	// Store the value again rather than changing the expiry: the key may have
+	// expired and been removed since it was read, but not on replay.
+	e.store.SetWithExpiry(key, entry.Value, expiresAt)
 	return nil
 }
 
@@ -275,7 +328,7 @@ func (e *Engine) Expire(key string, ttl time.Duration) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	if err := e.put(key, entry.Value, expiryAfter(ttl)); err != nil {
+	if err := e.setExpiry(key, entry, expiryAfter(ttl)); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -342,7 +395,7 @@ func (e *Engine) Persist(key string) (bool, error) {
 	if !ok || entry.ExpiresAt == 0 {
 		return false, nil
 	}
-	if err := e.put(key, entry.Value, 0); err != nil {
+	if err := e.setExpiry(key, entry, 0); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -372,12 +425,10 @@ func (e *Engine) Delete(key string) (bool, error) {
 		return false, nil
 	}
 
-	record := wal.NewRecord(wal.OpDelete, key, "")
-	if err := e.wal.Write(record); err != nil {
-		return false, fmt.Errorf("failed to write to WAL: %w", err)
+	if err := e.wal.Append(record.Op{Kind: record.Delete, Key: key}); err != nil {
+		return false, err
 	}
 	e.store.Delete(key)
-	e.walEntryCount++
 	if e.analytics != nil {
 		e.analytics.RemoveKey(key)
 	}
@@ -389,12 +440,10 @@ func (e *Engine) Clear() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	record := wal.NewRecord(wal.OpClear, "", "")
-	if err := e.wal.Write(record); err != nil {
-		return fmt.Errorf("failed to write to WAL: %w", err)
+	if err := e.wal.Append(record.Op{Kind: record.Clear}); err != nil {
+		return err
 	}
 	e.store.Clear()
-	e.walEntryCount++
 	if e.analytics != nil {
 		e.analytics.RetainKeys(func(string) bool { return false })
 	}
@@ -411,9 +460,8 @@ func (e *Engine) Sync() error {
 	return e.wal.Sync()
 }
 
-// Close closes the engine, WAL, and TTL manager.
-// Waits for any in-flight compaction to finish before closing the WAL so
-// the file isn't yanked out from under a running snapshot+truncate.
+// Close stops background work, flushes the WAL to disk and closes it.
+// Waits for any in-flight compaction to finish first.
 func (e *Engine) Close() error {
 	log.Println("Closing engine...")
 
@@ -427,21 +475,21 @@ func (e *Engine) Close() error {
 	}
 	e.compactionWG.Wait()
 
-	if err := e.wal.Close(); err != nil {
-		return fmt.Errorf("failed to close WAL: %w", err)
+	err := e.wal.Close()
+	if lerr := e.dirLock.Close(); err == nil {
+		err = lerr
+	}
+	if err != nil {
+		return fmt.Errorf("failed to close engine: %w", err)
 	}
 	log.Println("Engine closed")
 	return nil
 }
 
-// WALSize returns the current size of the WAL file in bytes
+// WALSize returns the current size of the WAL in bytes, and an error if the
+// WAL has stopped accepting writes.
 func (e *Engine) WALSize() (int64, error) {
-	return e.wal.Size()
-}
-
-// WALPath returns the path to the WAL file
-func (e *Engine) WALPath() string {
-	return e.wal.Path()
+	return e.wal.Size(), e.wal.Err()
 }
 
 // compactionLoop runs in the background and triggers compaction when needed
@@ -464,101 +512,85 @@ func (e *Engine) compactionLoop() {
 
 // needsCompaction checks if compaction should be triggered
 func (e *Engine) needsCompaction() bool {
-	// Read immutable config fields without lock (set once during init, never change)
-	// This ensures consistent access pattern with Set/Get which also read without lock
-	enableAnalytics := e.enableAnalytics
-	scheduler := e.scheduler
-
-	e.mu.RLock()
-	walEntryCount := e.walEntryCount
-	maxWALEntries := e.maxWALEntries
-	maxWALSize := e.maxWALSize
-	e.mu.RUnlock()
+	entries, size := e.wal.Records(), e.wal.Size()
 
 	// Check hard limits first
-	if walEntryCount >= maxWALEntries {
+	if entries >= e.maxWALEntries || size >= e.maxWALSize {
 		return true
 	}
 
-	size, err := e.wal.Size()
-	if err == nil && size >= maxWALSize {
-		return true
-	}
-
-	// If analytics enabled, use smart scheduling
-	if enableAnalytics && scheduler != nil {
-		score := scheduler.ShouldCompactNow()
-		// If score > 0.7 and we're approaching limits, compact
-		if score > 0.7 && (walEntryCount >= maxWALEntries/2 || (err == nil && size >= maxWALSize/2)) {
-			return true
-		}
+	// If analytics enabled, use smart scheduling: compact early if this is a
+	// good time and we're approaching the limits
+	if e.enableAnalytics && e.scheduler != nil && e.scheduler.ShouldCompactNow() > 0.7 {
+		return entries >= e.maxWALEntries/2 || size >= e.maxWALSize/2
 	}
 
 	return false
 }
 
-// Compact creates a snapshot and truncates the WAL
+// Compact writes a snapshot and removes the WAL records it replaces.
+//
+// Writes are only paused while switching to a new WAL segment and copying
+// pointers to the current entries. The snapshot is written without holding any
+// lock. If anything fails or the process stops, the old snapshot and all WAL
+// segments are still there, so nothing is lost.
 func (e *Engine) Compact() error {
-	// Read immutable config fields without lock (set once during init, never change)
-	enableAnalytics := e.enableAnalytics
-	scheduler := e.scheduler
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.compactMu.Lock()
+	defer e.compactMu.Unlock()
 
 	log.Println("Starting compaction...")
 	start := time.Now()
-	keyCount := e.store.Len()
-	walSizeBefore, _ := e.wal.Size()
+	walSizeBefore := e.wal.Size()
 
-	// Get current store state including TTL.
-	data := make(map[string]snapshot.EntryData)
-	e.store.RangeWithTTL(func(key string, entry *store.Entry) bool {
-		data[key] = snapshot.EntryData{
-			Value:     entry.Value,
-			ExpiresAt: entry.ExpiresAt,
-		}
-		return true
-	})
+	// Flush most of the log while writes continue, so that Rotate, which
+	// flushes the rest, doesn't pause them for long
+	if err := e.wal.Sync(); err != nil {
+		return err
+	}
+
+	e.mu.Lock()
+	pauseStart := time.Now()
+	seq, err := e.wal.Rotate()
+	if err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	entries := e.store.Entries()
+	pause := time.Since(pauseStart)
+	e.mu.Unlock()
+
+	if err := e.writeSnapshot(seq, entries); err != nil {
+		return err
+	}
+	if err := e.wal.RemoveBefore(seq); err != nil {
+		return err
+	}
 
 	// Drop stats for keys that have expired. A tracked key was written at some
 	// point, so between compactions leftovers are limited by the WAL length.
 	if e.analytics != nil {
 		e.analytics.RetainKeys(func(key string) bool {
-			_, live := data[key]
+			_, live := e.store.GetEntry(key)
 			return live
 		})
 	}
 
-	if err := e.snapshotWriter.Create(data); err != nil {
-		return fmt.Errorf("failed to create snapshot: %w", err)
-	}
-
-	// Truncate WAL (all data is now in snapshot)
-	if err := e.wal.Truncate(); err != nil {
-		return fmt.Errorf("failed to truncate WAL: %w", err)
-	}
-
-	// Reset entry count
-	e.walEntryCount = 0
-
 	elapsed := time.Since(start)
-	log.Printf("Compaction complete: %d keys compacted in %v", len(data), elapsed)
+	log.Printf("Compaction complete: %d keys in %v (writes paused for %v)", len(entries), elapsed, pause)
 
 	// Record compaction event for analytics
-	if enableAnalytics && scheduler != nil {
-		event := analytics.CompactionEvent{
+	if e.enableAnalytics && e.scheduler != nil {
+		e.scheduler.RecordCompaction(analytics.CompactionEvent{
 			Timestamp:    start,
 			Hour:         start.Hour(),
 			DayOfWeek:    int(start.Weekday()),
 			RequestRate:  0, // Would need to track this
 			Duration:     elapsed,
-			KeyCount:     keyCount,
+			KeyCount:     len(entries),
 			WALSize:      walSizeBefore,
-			UserImpact:   elapsed.Seconds() * 1000, // ms
+			UserImpact:   pause.Seconds() * 1000, // ms
 			WasAutomatic: true,
-		}
-		scheduler.RecordCompaction(event)
+		})
 	}
 
 	return nil
@@ -576,13 +608,8 @@ func (e *Engine) CompactionStats() map[string]any {
 	analyticsTracker := e.analytics
 	scheduler := e.scheduler
 
-	e.mu.RLock()
-	walEntryCount := e.walEntryCount
-	maxWALEntries := e.maxWALEntries
-	maxWALSize := e.maxWALSize
-	e.mu.RUnlock()
-
-	walSize, _ := e.wal.Size()
+	walEntryCount, walSize := e.wal.Records(), e.wal.Size()
+	maxWALEntries, maxWALSize := e.maxWALEntries, e.maxWALSize
 	ttlStats := e.ttlManager.Stats()
 
 	stats := map[string]any{

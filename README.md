@@ -221,6 +221,7 @@ BenchmarkClient_Set   17912 ns/op   581 B/op   23 allocs/op   (TCP)
 
 - [Quick Start Guide](docs/QUICKSTART.md)
 - [API Reference](docs/API_REFERENCE.md)
+- [Storage](docs/STORAGE.md) - Files, durability, backups and upgrading
 - [Testing Guide](docs/TESTING.md)
 - [Changelog](docs/CHANGELOG.md)
 

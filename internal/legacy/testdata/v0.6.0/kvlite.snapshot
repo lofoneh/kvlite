@@ -1,0 +1,35 @@
+{
+  "timestamp": 1798497196964056000,
+  "version": 2,
+  "key_count": 9,
+  "data": {
+    "deleted": {
+      "value": "gone"
+    },
+    "expired": {
+      "value": "old"
+    },
+    "json": {
+      "value": "{\"text\":\"line1\\nline2\",\"path\":\"C:\\\\new\"}"
+    },
+    "pipes": {
+      "value": "a|b\\|c"
+    },
+    "plain": {
+      "value": "value"
+    },
+    "replaced": {
+      "value": "old"
+    },
+    "spaces": {
+      "value": "hello big world"
+    },
+    "ttl-snapshot": {
+      "value": "long",
+      "expires_at": 4952097196962954900
+    },
+    "unicode": {
+      "value": "héllo ✓"
+    }
+  }
+}

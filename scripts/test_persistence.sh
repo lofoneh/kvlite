@@ -254,8 +254,6 @@ main() {
     echo -e "${GREEN}║  All Persistence Tests Passed! ✓         ║${NC}"
     echo -e "${GREEN}╚══════════════════════════════════════════╝${NC}"
     echo ""
-    echo "WAL file created at: ./test-data/kvlite.wal"
-    echo "Check it with: cat ./test-data/kvlite.wal"
 }
 
 main "$@"
