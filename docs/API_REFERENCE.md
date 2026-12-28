@@ -133,7 +133,7 @@ APPEND key value
 - `key` - The key to append to
 - `value` - The value to append
 
-**Returns:** The length of the string after appending
+**Returns:** The length of the string after appending. An existing TTL is kept.
 
 **Example:**
 ```
@@ -191,7 +191,7 @@ INCR key
 **Arguments:**
 - `key` - The key to increment (creates with value 1 if doesn't exist)
 
-**Returns:** The new value after incrementing
+**Returns:** The new value after incrementing. An existing TTL is kept.
 
 **Errors:** `-ERR value is not an integer` if value isn't numeric
 
@@ -223,7 +223,7 @@ DECR key
 **Arguments:**
 - `key` - The key to decrement (creates with value -1 if doesn't exist)
 
-**Returns:** The new value after decrementing
+**Returns:** The new value after decrementing. An existing TTL is kept.
 
 **Errors:** `-ERR value is not an integer` if value isn't numeric
 
@@ -255,7 +255,7 @@ SETEX key seconds value
 
 **Returns:** `+OK` on success
 
-**Errors:** `-ERR invalid TTL` if seconds is not a positive integer
+**Errors:** `-ERR invalid TTL` if seconds is not a positive integer, or is over 100 years
 
 **Example:**
 ```
@@ -280,6 +280,8 @@ EXPIRE key seconds
 **Returns:**
 - `1` if TTL was set
 - `0` if key doesn't exist
+
+**Errors:** `-ERR invalid TTL` if seconds is not a positive integer, or is over 100 years
 
 **Example:**
 ```
