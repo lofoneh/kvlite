@@ -37,27 +37,23 @@ func setupTestServer(t *testing.T) *testServer {
 	}
 
 	server := api.NewServer(cfg, eng)
-
-	errChan := make(chan error, 1)
-	go func() {
-		if err := server.Start(); err != nil {
-			errChan <- err
-		}
-	}()
-
-	time.Sleep(100 * time.Millisecond)
-
-	select {
-	case err := <-errChan:
-		t.Fatalf("Server failed to start: %v", err)
-	default:
-	}
+	serve(t, server)
 
 	return &testServer{
 		server: server,
 		engine: eng,
 		addr:   server.Addr(),
 	}
+}
+
+// serve starts server in the background. It is ready for connections, and its
+// address is known, when serve returns.
+func serve(tb testing.TB, server *api.Server) {
+	tb.Helper()
+	if err := server.Listen(); err != nil {
+		tb.Fatalf("Server failed to start: %v", err)
+	}
+	go func() { _ = server.Start() }()
 }
 
 func (ts *testServer) close() {
@@ -456,10 +452,8 @@ func TestClient_MGet(t *testing.T) {
 		t.Errorf("MGet failed: %v", err)
 	}
 
-	// Note: MGet returns multiline response as single joined string
-	// The actual behavior depends on how server handles multiline
-	if len(values) < 1 {
-		t.Error("MGet should return values")
+	if len(values) != 2 || values[0] != "value1" || values[1] != "value2" {
+		t.Errorf("MGet = %q, want [value1 value2]", values)
 	}
 }
 
@@ -536,8 +530,7 @@ func BenchmarkPool_GetPut(b *testing.B) {
 	cfg := &config.Config{Host: "localhost", Port: 0}
 	eng, _ := engine.New(engine.Options{WALPath: tmpDir})
 	server := api.NewServer(cfg, eng)
-	go func() { _ = server.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	serve(b, server)
 
 	ts.server = server
 	ts.engine = eng
@@ -565,8 +558,7 @@ func BenchmarkClient_Set(b *testing.B) {
 	cfg := &config.Config{Host: "localhost", Port: 0}
 	eng, _ := engine.New(engine.Options{WALPath: tmpDir})
 	server := api.NewServer(cfg, eng)
-	go func() { _ = server.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	serve(b, server)
 
 	ts.server = server
 	ts.engine = eng
@@ -593,8 +585,7 @@ func BenchmarkClient_Get(b *testing.B) {
 	cfg := &config.Config{Host: "localhost", Port: 0}
 	eng, _ := engine.New(engine.Options{WALPath: tmpDir})
 	server := api.NewServer(cfg, eng)
-	go func() { _ = server.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	serve(b, server)
 
 	ts.server = server
 	ts.engine = eng

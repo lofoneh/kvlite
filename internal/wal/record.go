@@ -43,17 +43,15 @@ func NewRecord(op OpType, key, value string) *Record {
 	return r
 }
 
-// NewRecordWithTTL creates a new WAL record carrying the absolute expiration
-// derived from now+ttl. ttl <= 0 means no TTL.
-func NewRecordWithTTL(op OpType, key, value string, ttl time.Duration) *Record {
+// NewRecordWithExpiry creates a new WAL record carrying an absolute expiration
+// in Unix nanoseconds. 0 means no TTL.
+func NewRecordWithExpiry(op OpType, key, value string, expiresAt int64) *Record {
 	r := &Record{
 		Timestamp: time.Now().UnixNano(),
 		Op:        op,
 		Key:       key,
 		Value:     value,
-	}
-	if ttl > 0 {
-		r.ExpiresAt = r.Timestamp + int64(ttl)
+		ExpiresAt: expiresAt,
 	}
 	r.Checksum = r.calculateChecksum()
 	return r
@@ -95,12 +93,28 @@ func escape(s string) string {
 	return s
 }
 
-// unescape reverses the escaping
+// unescape reverses the escaping. It must be a single left-to-right pass:
+// replacing one sequence at a time would read the second backslash of an
+// escaped `\\` followed by n as a newline, corrupting values like `C:\new`.
 func unescape(s string) string {
-	s = strings.ReplaceAll(s, "\\n", "\n")  // Unescape newline
-	s = strings.ReplaceAll(s, "\\|", "|")   // Unescape pipe
-	s = strings.ReplaceAll(s, "\\\\", "\\") // Unescape backslash last
-	return s
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 == len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		i++
+		if s[i] == 'n' {
+			b.WriteByte('\n')
+		} else {
+			b.WriteByte(s[i]) // `\\` or `\|`
+		}
+	}
+	return b.String()
 }
 
 // Encode converts the record to a string format for writing to disk.

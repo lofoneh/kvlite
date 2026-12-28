@@ -9,12 +9,30 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 var (
 	ErrPoolClosed = errors.New("connection pool is closed")
 	ErrTimeout    = errors.New("operation timeout")
+
+	// ErrInvalidArgument is returned, before anything is sent, for arguments
+	// the line-based protocol can't represent. Sending them would make the
+	// server run a different command than the one asked for.
+	ErrInvalidArgument = errors.New("invalid argument")
 )
+
+// checkWord returns an error unless s would reach the server as exactly one
+// argument, which keys and MSET values must.
+func checkWord(what, s string) error {
+	if s == "" {
+		return fmt.Errorf("%w: %s is empty", ErrInvalidArgument, what)
+	}
+	if strings.IndexFunc(s, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("%w: %s %q contains whitespace", ErrInvalidArgument, what, s)
+	}
+	return nil
+}
 
 // Connection wraps a net.Conn with read/write helpers
 type Connection struct {
@@ -193,33 +211,53 @@ func (p *Pool) Stats() map[string]int {
 
 // Connection methods
 
-// Do executes a command and returns the response
+// Do executes a command and returns the first line of the response.
+//
+// Commands with multi-line replies (KEYS, SCAN, MGET, HOTKEYS, ANOMALIES,
+// HEALTH) leave the other lines unread. The pool won't reuse a connection in
+// that state, but don't send further commands on it yourself.
 func (c *Connection) Do(cmd string, args ...string) (string, error) {
+	lines, err := c.do(1, cmd, args...)
+	if err != nil {
+		return "", err
+	}
+	return lines[0], nil
+}
+
+// do executes a command whose reply is exactly n lines long
+func (c *Connection) do(n int, cmd string, args ...string) ([]string, error) {
 	// Build command
 	fullCmd := cmd
 	if len(args) > 0 {
 		fullCmd += " " + strings.Join(args, " ")
 	}
+	if strings.ContainsAny(fullCmd, "\r\n") {
+		return nil, fmt.Errorf("%w: %s arguments can't contain line breaks", ErrInvalidArgument, cmd)
+	}
 
 	// Send command
 	if _, err := c.writer.WriteString(fullCmd + "\n"); err != nil {
 		c.close()
-		return "", err
+		return nil, err
 	}
 
 	if err := c.writer.Flush(); err != nil {
 		c.close()
-		return "", err
+		return nil, err
 	}
 
 	// Read response
-	response, err := c.reader.ReadString('\n')
-	if err != nil {
-		c.close()
-		return "", err
+	lines := make([]string, n)
+	for i := range lines {
+		line, err := c.reader.ReadString('\n')
+		if err != nil {
+			c.close()
+			return nil, err
+		}
+		lines[i] = strings.TrimSpace(line)
 	}
 
-	return strings.TrimSpace(response), nil
+	return lines, nil
 }
 
 // Close returns the connection to the pool
@@ -240,6 +278,11 @@ func (c *Connection) close() {
 // EOF/RST or unexpected bytes mean dead.
 func (c *Connection) isAlive() bool {
 	if c.conn == nil {
+		return false
+	}
+
+	// Leftovers of an earlier reply would be returned to the next command
+	if c.reader.Buffered() > 0 {
 		return false
 	}
 
@@ -274,8 +317,13 @@ func NewClient(addr string) (*Client, error) {
 	return &Client{pool: pool}, nil
 }
 
-// Set stores a key-value pair
+// Set stores a key-value pair.
+// The value can't contain line breaks, and runs of spaces in it are collapsed.
 func (c *Client) Set(key, value string) error {
+	if err := checkWord("key", key); err != nil {
+		return err
+	}
+
 	conn, err := c.pool.Get()
 	if err != nil {
 		return err
@@ -296,6 +344,10 @@ func (c *Client) Set(key, value string) error {
 
 // Get retrieves a value by key
 func (c *Client) Get(key string) (string, error) {
+	if err := checkWord("key", key); err != nil {
+		return "", err
+	}
+
 	conn, err := c.pool.Get()
 	if err != nil {
 		return "", err
@@ -316,6 +368,10 @@ func (c *Client) Get(key string) (string, error) {
 
 // Delete removes a key
 func (c *Client) Delete(key string) error {
+	if err := checkWord("key", key); err != nil {
+		return err
+	}
+
 	conn, err := c.pool.Get()
 	if err != nil {
 		return err
@@ -334,18 +390,26 @@ func (c *Client) Delete(key string) error {
 	return nil
 }
 
-// MSet sets multiple key-value pairs
+// MSet sets multiple key-value pairs.
+// Unlike with Set, values can't contain spaces: MSET separates its arguments
+// with them.
 func (c *Client) MSet(pairs map[string]string) error {
+	args := make([]string, 0, len(pairs)*2)
+	for k, v := range pairs {
+		if err := checkWord("key", k); err != nil {
+			return err
+		}
+		if err := checkWord("value", v); err != nil {
+			return err
+		}
+		args = append(args, k, v)
+	}
+
 	conn, err := c.pool.Get()
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-
-	args := make([]string, 0, len(pairs)*2)
-	for k, v := range pairs {
-		args = append(args, k, v)
-	}
 
 	response, err := conn.Do("MSET", args...)
 	if err != nil {
@@ -359,20 +423,26 @@ func (c *Client) MSet(pairs map[string]string) error {
 	return nil
 }
 
-// MGet retrieves multiple values
+// MGet retrieves multiple values, in the same order as keys.
+// Missing keys are returned as "(nil)".
 func (c *Client) MGet(keys []string) ([]string, error) {
+	if len(keys) == 0 {
+		return []string{}, nil
+	}
+	for _, key := range keys {
+		if err := checkWord("key", key); err != nil {
+			return nil, err
+		}
+	}
+
 	conn, err := c.pool.Get()
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 
-	response, err := conn.Do("MGET", keys...)
-	if err != nil {
-		return nil, err
-	}
-
-	return strings.Split(response, "\n"), nil
+	// The server replies with one line per key
+	return conn.do(len(keys), "MGET", keys...)
 }
 
 // Close closes the client and its connection pool

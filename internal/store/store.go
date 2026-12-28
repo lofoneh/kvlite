@@ -26,11 +26,12 @@ func (s *Store) Set(key, value string) {
 	s.data[key] = NewEntry(value)
 }
 
-// SetWithTTL stores a key-value pair with TTL
-func (s *Store) SetWithTTL(key, value string, ttl time.Duration) {
+// SetWithExpiry stores a key-value pair that expires at expiresAt
+// (Unix nanoseconds, 0 means no expiration)
+func (s *Store) SetWithExpiry(key, value string, expiresAt int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data[key] = NewEntryWithTTL(value, ttl)
+	s.data[key] = &Entry{Value: value, ExpiresAt: expiresAt}
 }
 
 // Get retrieves a value by key (with lazy expiration)
@@ -78,36 +79,6 @@ func (s *Store) Delete(key string) bool {
 	_, existed := s.data[key]
 	delete(s.data, key)
 	return existed
-}
-
-// Expire sets a TTL on an existing key
-// Returns true if key exists, false otherwise
-func (s *Store) Expire(key string, ttl time.Duration) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	entry, ok := s.data[key]
-	if !ok || entry.IsExpired() {
-		return false
-	}
-
-	entry.SetExpiration(ttl)
-	return true
-}
-
-// Persist removes TTL from a key
-// Returns true if key exists, false otherwise
-func (s *Store) Persist(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	entry, ok := s.data[key]
-	if !ok || entry.IsExpired() {
-		return false
-	}
-
-	entry.RemoveExpiration()
-	return true
 }
 
 // TTL returns the remaining time to live for a key
@@ -223,63 +194,40 @@ func matchPattern(pattern, str string) bool {
 		return true
 	}
 
-	return globMatch(pattern, str, 0, 0)
+	return globMatch(pattern, str)
 }
 
-// globMatch implements recursive glob matching
-func globMatch(pattern, str string, pIdx, sIdx int) bool {
-	pLen := len(pattern)
-	sLen := len(str)
+// globMatch matches str against pattern in O(len(pattern) * len(str)) time.
+//
+// On a mismatch it only ever goes back to the most recent star and lets that
+// star take one more character. Earlier stars never need revisiting, because
+// they already matched the shortest prefix they could. Trying every star (as a
+// recursive matcher does) is exponential, and this runs under the store lock.
+func globMatch(pattern, str string) bool {
+	p, s := 0, 0
+	star, starStr := -1, 0 // last star seen, and where its match ends in str
 
-	// Both exhausted - match
-	if pIdx == pLen && sIdx == sLen {
-		return true
-	}
-
-	// Pattern exhausted but string not - no match
-	if pIdx == pLen {
-		return false
-	}
-
-	// Check for wildcards
-	if pIdx < pLen && pattern[pIdx] == '*' {
-		// Skip consecutive stars
-		for pIdx < pLen && pattern[pIdx] == '*' {
-			pIdx++
+	for s < len(str) {
+		switch {
+		case p < len(pattern) && pattern[p] == '*':
+			star, starStr = p, s
+			p++
+		case p < len(pattern) && (pattern[p] == '?' || pattern[p] == str[s]):
+			p++
+			s++
+		case star >= 0:
+			starStr++
+			p, s = star+1, starStr
+		default:
+			return false
 		}
-
-		// Star at end matches everything
-		if pIdx == pLen {
-			return true
-		}
-
-		// Try matching star with 0 or more characters
-		for sIdx <= sLen {
-			if globMatch(pattern, str, pIdx, sIdx) {
-				return true
-			}
-			sIdx++
-		}
-		return false
 	}
 
-	// String exhausted but pattern not - check if remaining is all stars
-	if sIdx == sLen {
-		for pIdx < pLen {
-			if pattern[pIdx] != '*' {
-				return false
-			}
-			pIdx++
-		}
-		return true
+	// Only stars can match the empty remainder
+	for p < len(pattern) && pattern[p] == '*' {
+		p++
 	}
-
-	// Match single character or ?
-	if pattern[pIdx] == '?' || pattern[pIdx] == str[sIdx] {
-		return globMatch(pattern, str, pIdx+1, sIdx+1)
-	}
-
-	return false
+	return p == len(pattern)
 }
 
 // Scan returns keys matching pattern with pagination
@@ -307,15 +255,16 @@ func (s *Store) Scan(cursor int, pattern string, count int) (int, []string, bool
 
 	// Paginate
 	start := cursor
-	if start >= len(allKeys) {
+	if start < 0 || start >= len(allKeys) {
 		return 0, []string{}, false
 	}
 
+	// Compare against what's left rather than start+count, which can overflow
+	if remaining := len(allKeys) - start; count > remaining {
+		count = remaining
+	}
 	end := start + count
 	hasMore := end < len(allKeys)
-	if end > len(allKeys) {
-		end = len(allKeys)
-	}
 
 	keys := allKeys[start:end]
 	nextCursor := 0

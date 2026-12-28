@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,7 +26,15 @@ type Server struct {
 	activeConns  int32
 	shutdownChan chan struct{}
 	wg           sync.WaitGroup
+
+	connMu  sync.Mutex // Protects conns and closing
+	conns   map[net.Conn]struct{}
+	closing bool
 }
+
+// shutdownWriteTimeout limits how long Shutdown waits for a client that has
+// stopped reading its reply.
+const shutdownWriteTimeout = 5 * time.Second
 
 // NewServer creates a new Server instance
 func NewServer(cfg *config.Config, eng *engine.Engine) *Server {
@@ -33,23 +42,40 @@ func NewServer(cfg *config.Config, eng *engine.Engine) *Server {
 		engine:       eng,
 		cfg:          cfg,
 		shutdownChan: make(chan struct{}),
+		conns:        make(map[net.Conn]struct{}),
 	}
 }
 
-// Start begins listening for connections
-func (s *Server) Start() error {
+// Listen binds the configured address without serving it yet. Clients can
+// connect, and Addr is accurate, as soon as it returns. Start calls it if it
+// hasn't been called already.
+func (s *Server) Listen() error {
 	if err := s.cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
+	s.listenerMu.Lock()
+	defer s.listenerMu.Unlock()
+	if s.listener != nil {
+		return nil
+	}
 	ln, err := net.Listen("tcp", s.cfg.Address())
 	if err != nil {
 		return fmt.Errorf("failed to start server: %w", err)
 	}
-	s.listenerMu.Lock()
 	s.listener = ln
-	s.listenerMu.Unlock()
-	log.Printf("kvlite server listening on %s", s.cfg.Address())
+	log.Printf("kvlite server listening on %s", ln.Addr())
+	return nil
+}
+
+// Start accepts and serves connections until Shutdown is called
+func (s *Server) Start() error {
+	if err := s.Listen(); err != nil {
+		return err
+	}
+	s.listenerMu.RLock()
+	ln := s.listener
+	s.listenerMu.RUnlock()
 
 	for {
 		select {
@@ -80,13 +106,38 @@ func (s *Server) Start() error {
 			}
 		}
 
-		s.wg.Add(1)
-		atomic.AddInt32(&s.activeConns, 1)
+		if !s.trackConn(conn) {
+			conn.Close() // Shutdown started after this connection was accepted
+			continue
+		}
 		go s.handleConnection(conn)
 	}
 }
 
-// Shutdown gracefully stops the server
+// trackConn registers a new connection, or returns false if the server is
+// shutting down.
+func (s *Server) trackConn(conn net.Conn) bool {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.closing {
+		return false
+	}
+	s.conns[conn] = struct{}{}
+	s.wg.Add(1)
+	atomic.AddInt32(&s.activeConns, 1)
+	return true
+}
+
+func (s *Server) untrackConn(conn net.Conn) {
+	s.connMu.Lock()
+	delete(s.conns, conn)
+	s.connMu.Unlock()
+	atomic.AddInt32(&s.activeConns, -1)
+	s.wg.Done()
+}
+
+// Shutdown gracefully stops the server. Commands that are already running
+// finish and send their replies; idle connections are closed.
 func (s *Server) Shutdown() error {
 	close(s.shutdownChan)
 	s.listenerMu.RLock()
@@ -95,6 +146,17 @@ func (s *Server) Shutdown() error {
 	if ln != nil {
 		ln.Close()
 	}
+
+	// Expiring the read deadline wakes handlers that are waiting for input
+	// without interrupting ones that are busy with a command.
+	s.connMu.Lock()
+	s.closing = true
+	for conn := range s.conns {
+		_ = conn.SetReadDeadline(time.Now())
+		_ = conn.SetWriteDeadline(time.Now().Add(shutdownWriteTimeout))
+	}
+	s.connMu.Unlock()
+
 	s.wg.Wait()
 	log.Println("server shutdown complete")
 	return nil
@@ -117,20 +179,29 @@ func (s *Server) Addr() string {
 // silently drop large SET payloads, so the buffer is sized up explicitly.
 const maxCommandSize = 4 * 1024 * 1024
 
+// maxTTLSeconds is the longest TTL accepted (100 years). It keeps the absolute
+// expiration, stored as Unix nanoseconds in an int64, from overflowing.
+const maxTTLSeconds = 100 * 365 * 24 * 60 * 60
+
 // Protocol caveat: the line-based wire format uses spaces as field separators
-// and \n as the record terminator. Values containing newlines are rejected by
-// the server (framing breaks); runs of spaces in values are collapsed. Encode
-// such values (e.g., base64) before SET if you need byte-exact round-trip.
+// and \n as the record terminator. The server can't tell a newline inside a
+// value from the end of the command: whatever follows it runs as the next
+// command. Clients must reject or encode such values (pkg/client rejects them).
+// Runs of spaces in values are collapsed. Encode values (e.g., base64) before
+// SET if you need byte-exact round-trip.
 
 // handleConnection processes commands from a single client
 func (s *Server) handleConnection(conn net.Conn) {
+	clientAddr := conn.RemoteAddr().String()
 	defer func() {
+		// A bug triggered by one client must not take down the others
+		if r := recover(); r != nil {
+			log.Printf("panic while serving %s: %v\n%s", clientAddr, r, debug.Stack())
+		}
 		conn.Close()
-		atomic.AddInt32(&s.activeConns, -1)
-		s.wg.Done()
+		s.untrackConn(conn)
 	}()
 
-	clientAddr := conn.RemoteAddr().String()
 	log.Printf("client connected: %s", clientAddr)
 
 	scanner := bufio.NewScanner(conn)
@@ -159,10 +230,39 @@ func (s *Server) handleConnection(conn net.Conn) {
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
+	if err := scanner.Err(); err != nil && !s.isShuttingDown() {
 		log.Printf("error reading from %s: %v", clientAddr, err)
 	}
 	log.Printf("client disconnected: %s", clientAddr)
+}
+
+func (s *Server) isShuttingDown() bool {
+	select {
+	case <-s.shutdownChan:
+		return true
+	default:
+		return false
+	}
+}
+
+// parseTTL parses a TTL argument in seconds
+func parseTTL(arg string) (time.Duration, bool) {
+	seconds, err := strconv.ParseInt(arg, 10, 64)
+	if err != nil || seconds <= 0 || seconds > maxTTLSeconds {
+		return 0, false
+	}
+	return time.Duration(seconds) * time.Second, true
+}
+
+// boolReply formats the result of a command that replies 1 or 0
+func boolReply(ok bool, err error) string {
+	if err != nil {
+		return fmt.Sprintf("-ERR %v", err)
+	}
+	if ok {
+		return "1"
+	}
+	return "0"
 }
 
 // processCommand parses and executes commands
@@ -191,13 +291,12 @@ func (s *Server) processCommand(line string) string {
 			return "-ERR SETEX requires key, seconds, and value"
 		}
 		key := parts[1]
-		seconds, err := strconv.ParseInt(parts[2], 10, 64)
-		if err != nil || seconds <= 0 {
+		ttl, ok := parseTTL(parts[2])
+		if !ok {
 			return "-ERR invalid TTL"
 		}
 		value := strings.Join(parts[3:], " ")
 
-		ttl := time.Duration(seconds) * time.Second
 		if err := s.engine.SetWithTTL(key, value, ttl); err != nil {
 			return fmt.Sprintf("-ERR failed to set: %v", err)
 		}
@@ -243,17 +342,11 @@ func (s *Server) processCommand(line string) string {
 		if len(parts) < 3 {
 			return "-ERR EXPIRE requires key and seconds"
 		}
-		key := parts[1]
-		seconds, err := strconv.ParseInt(parts[2], 10, 64)
-		if err != nil || seconds <= 0 {
+		ttl, ok := parseTTL(parts[2])
+		if !ok {
 			return "-ERR invalid TTL"
 		}
-
-		ttl := time.Duration(seconds) * time.Second
-		if s.engine.Expire(key, ttl) {
-			return "1"
-		}
-		return "0"
+		return boolReply(s.engine.Expire(parts[1], ttl))
 
 	case "TTL":
 		if len(parts) < 2 {
@@ -279,11 +372,7 @@ func (s *Server) processCommand(line string) string {
 		if len(parts) < 2 {
 			return "-ERR PERSIST requires key"
 		}
-		key := parts[1]
-		if s.engine.Persist(key) {
-			return "1"
-		}
-		return "0"
+		return boolReply(s.engine.Persist(parts[1]))
 
 	case "KEYS":
 		pattern := "*"
@@ -309,7 +398,7 @@ func (s *Server) processCommand(line string) string {
 
 		var err error
 		cursor, err = strconv.Atoi(parts[1])
-		if err != nil {
+		if err != nil || cursor < 0 {
 			return "-ERR invalid cursor"
 		}
 

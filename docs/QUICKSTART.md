@@ -30,8 +30,8 @@ make build
 # Build image
 docker build -t kvlite .
 
-# Run container
-docker run -p 6380:6380 kvlite
+# Run container (the named volume keeps data when the container is removed)
+docker run -p 6380:6380 -v kvlite-data:/app/data kvlite
 ```
 
 ## Connect to the Server
@@ -332,6 +332,10 @@ terminated by `\n`. Two consequences worth knowing:
   `SET k "a   b"` stores the value as `"a b"`. If you need byte-exact
   round-trip for arbitrary text, encode the value first (base64, URL-encode,
   etc.) before SET, and decode after GET.
+- **If you write your own client, reject or encode line breaks in user input.**
+  The server runs whatever follows a `\n` as the next command, so an unchecked
+  value such as `x\nCLEAR` deletes every key. The Go client in `pkg/client`
+  returns `ErrInvalidArgument` instead of sending it.
 
 ## Troubleshooting
 

@@ -52,8 +52,10 @@ make build
 
 ```bash
 docker build -t kvlite .
-docker run -p 6380:6380 kvlite
+docker run -p 6380:6380 -v kvlite-data:/app/data kvlite
 ```
+
+The named volume keeps your data when the container is removed.
 
 ## Commands
 
