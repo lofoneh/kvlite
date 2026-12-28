@@ -39,29 +39,23 @@ func setupTestServer(t *testing.T) *TestServer {
 	}
 
 	server := api.NewServer(cfg, eng)
-
-	// Start server in goroutine
-	errChan := make(chan error, 1)
-	go func() {
-		if err := server.Start(); err != nil {
-			errChan <- err
-		}
-	}()
-
-	// Wait for server to start and check for errors
-	time.Sleep(100 * time.Millisecond)
-
-	select {
-	case err := <-errChan:
-		t.Fatalf("Server failed to start: %v", err)
-	default:
-	}
+	serve(t, server)
 
 	return &TestServer{
 		server: server,
 		engine: eng,
 		addr:   server.Addr(), // Use actual address from listener
 	}
+}
+
+// serve starts server in the background. It is ready for connections, and its
+// address is known, when serve returns.
+func serve(tb testing.TB, server *api.Server) {
+	tb.Helper()
+	if err := server.Listen(); err != nil {
+		tb.Fatalf("Server failed to start: %v", err)
+	}
+	go func() { _ = server.Start() }()
 }
 
 func (ts *TestServer) sendCommand(t *testing.T, cmd string) string {
@@ -217,8 +211,7 @@ func TestIntegration_Persistence(t *testing.T) {
 	}
 
 	server1 := api.NewServer(cfg1, eng1)
-	go func() { _ = server1.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	serve(t, server1)
 
 	addr1 := server1.Addr()
 
@@ -259,8 +252,7 @@ func TestIntegration_Persistence(t *testing.T) {
 	}
 
 	server2 := api.NewServer(cfg2, eng2)
-	go func() { _ = server2.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	serve(t, server2)
 
 	addr2 := server2.Addr()
 
@@ -318,8 +310,7 @@ func BenchmarkIntegration_SET(b *testing.B) {
 	cfg := &config.Config{Host: "localhost", Port: 0}
 	eng, _ := engine.New(engine.Options{WALPath: tmpDir})
 	server := api.NewServer(cfg, eng)
-	go func() { _ = server.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	serve(b, server)
 
 	addr := server.Addr()
 

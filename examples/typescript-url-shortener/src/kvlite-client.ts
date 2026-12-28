@@ -124,6 +124,12 @@ export class KVLiteConnection extends EventEmitter {
       throw new Error('Not connected to kvlite');
     }
 
+    // The protocol ends commands at a line break, so one inside a value would
+    // make the server run the rest of the value as a separate command.
+    if (/[\r\n]/.test(command)) {
+      throw new Error('kvlite commands cannot contain line breaks');
+    }
+
     const startTime = performance.now();
     logger.command(command);
 

@@ -62,7 +62,7 @@ func TestRecord_EncodeDecodeValidate(t *testing.T) {
 
 func TestRecord_TTLRoundTrip(t *testing.T) {
 	ttl := 30 * time.Second
-	record := NewRecordWithTTL(OpSet, "key", "value", ttl)
+	record := NewRecordWithExpiry(OpSet, "key", "value", time.Now().Add(ttl).UnixNano())
 
 	if record.ExpiresAt == 0 {
 		t.Fatal("expected ExpiresAt to be set")

@@ -14,7 +14,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Example use cases (caching, sessions, rate limiting, locks, counters)
 - Complete documentation (README, QUICKSTART, API Reference, Testing Guide)
 
+### Changed
+- `INCR`, `DECR` and `APPEND` keep the key's TTL instead of removing it
+- `PERSIST` returns `0` for a key that has no TTL, as documented
+- TTLs over 100 years are rejected with `-ERR invalid TTL`
+- The Go client returns `ErrInvalidArgument` for line breaks in any argument,
+  and for whitespace in keys and `MSet` values
+- docker-compose stores data in a named volume
+
 ### Fixed
+- Server crash on `SCAN` with a negative cursor or a very large `COUNT`
+- Server freeze on `KEYS`/`SCAN` patterns with many `*`
+- Server failing to restart when a value contained a literal `\n` (common in
+  JSON), when a record was over 64 KB, or after a crash mid-write
+- Old value reappearing after a restart when its replacement had expired
+- `EXPIRE` and `PERSIST` being forgotten on restart
+- Shutdown hanging while any client was connected
+- A panic in one connection stopping the whole server
+- Go client `MGet` returning only the first value, and leaving the rest to be
+  returned by later commands
+- Analytics memory growing with every key ever requested
 - Integration test port validation (allow port 0 for random assignment)
 - Test timeout issues with server shutdown
 - Example build error (redundant newline)
