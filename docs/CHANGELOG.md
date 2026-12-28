@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed
+- Building kvlite requires Go 1.27 or later
+
+---
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

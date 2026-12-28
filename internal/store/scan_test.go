@@ -11,7 +11,7 @@ import (
 
 func TestStore_ScanHandlesOutOfRangeArguments(t *testing.T) {
 	s := New()
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		s.Set(fmt.Sprintf("k%d", i), "v")
 	}
 

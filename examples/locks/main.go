@@ -115,7 +115,7 @@ func (dl *DistributedLock) Acquire() (bool, error) {
 
 // AcquireWithRetry attempts to acquire the lock with retries
 func (dl *DistributedLock) AcquireWithRetry(maxAttempts int, retryDelay time.Duration) (bool, error) {
-	for i := 0; i < maxAttempts; i++ {
+	for i := range maxAttempts {
 		acquired, err := dl.Acquire()
 		if err != nil {
 			return false, err
@@ -304,7 +304,7 @@ func main() {
 	fmt.Println("   Lock acquired (TTL: 5 seconds)")
 
 	// Simulate long operation
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		time.Sleep(2 * time.Second)
 		extended, _ := lock4.Extend()
 		fmt.Printf("   Extended lock at %ds: %v\n", (i+1)*2, extended)
@@ -317,7 +317,7 @@ func main() {
 	var wg sync.WaitGroup
 	results := make(chan string, 5)
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
@@ -355,7 +355,7 @@ func main() {
 	semaphore := lm.NewSemaphore("api:connections", 3, 10)
 
 	var semWg sync.WaitGroup
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		semWg.Add(1)
 		go func(workerID int) {
 			defer semWg.Done()

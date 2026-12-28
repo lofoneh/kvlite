@@ -23,7 +23,7 @@ type Server struct {
 	listener     net.Listener
 	listenerMu   sync.RWMutex // Protects listener field
 	cfg          *config.Config
-	activeConns  int32
+	activeConns  atomic.Int32
 	shutdownChan chan struct{}
 	wg           sync.WaitGroup
 
@@ -97,7 +97,7 @@ func (s *Server) Start() error {
 
 		// Check connection limit
 		if s.cfg.MaxConnections > 0 {
-			current := atomic.LoadInt32(&s.activeConns)
+			current := s.activeConns.Load()
 			if current >= int32(s.cfg.MaxConnections) {
 				log.Printf("connection limit reached, rejecting %s", conn.RemoteAddr())
 				_, _ = conn.Write([]byte("-ERR connection limit reached\n"))
@@ -124,7 +124,7 @@ func (s *Server) trackConn(conn net.Conn) bool {
 	}
 	s.conns[conn] = struct{}{}
 	s.wg.Add(1)
-	atomic.AddInt32(&s.activeConns, 1)
+	s.activeConns.Add(1)
 	return true
 }
 
@@ -132,7 +132,7 @@ func (s *Server) untrackConn(conn net.Conn) {
 	s.connMu.Lock()
 	delete(s.conns, conn)
 	s.connMu.Unlock()
-	atomic.AddInt32(&s.activeConns, -1)
+	s.activeConns.Add(-1)
 	s.wg.Done()
 }
 
@@ -446,7 +446,7 @@ func (s *Server) processCommand(line string) string {
 		walSize, _ := s.engine.WALSize()
 		return fmt.Sprintf("+OK keys=%d connections=%d wal_size=%d",
 			s.engine.Len(),
-			atomic.LoadInt32(&s.activeConns),
+			s.activeConns.Load(),
 			walSize)
 
 	case "SYNC":
@@ -471,7 +471,7 @@ func (s *Server) processCommand(line string) string {
 
 		result := fmt.Sprintf("+OK keys=%d connections=%d wal_size=%d wal_entries=%d needs_compaction=%v ttl_expired=%d ttl_checks=%d",
 			s.engine.Len(),
-			atomic.LoadInt32(&s.activeConns),
+			s.activeConns.Load(),
 			walSize,
 			walEntries,
 			needsCompaction,
@@ -523,11 +523,11 @@ func (s *Server) processCommand(line string) string {
 			return "(empty list)"
 		}
 
-		result := ""
+		var result strings.Builder
 		for _, stats := range hotKeys {
-			result += fmt.Sprintf("%s (reads=%d writes=%d)\n", stats.Key, stats.Reads, stats.Writes)
+			fmt.Fprintf(&result, "%s (reads=%d writes=%d)\n", stats.Key, stats.Reads, stats.Writes)
 		}
-		return strings.TrimSuffix(result, "\n")
+		return strings.TrimSuffix(result.String(), "\n")
 
 	case "SUGGEST-TTL":
 		if len(parts) < 2 {
@@ -616,7 +616,7 @@ func (s *Server) processCommand(line string) string {
 	"connections": %d,
 	"wal_size": %d,
 	"wal_healthy": %v
-	}`, status, s.engine.Len(), atomic.LoadInt32(&s.activeConns), walSize, walErr == nil)
+	}`, status, s.engine.Len(), s.activeConns.Load(), walSize, walErr == nil)
 
 		return health
 

@@ -260,7 +260,7 @@ func TestSnapshot_LargeDataset(t *testing.T) {
 
 	// Create large dataset
 	data := make(map[string]EntryData)
-	for i := 0; i < 10000; i++ {
+	for i := range 10000 {
 		key := fmt.Sprintf("key%d", i)
 		value := fmt.Sprintf("value%d", i)
 		data[key] = EntryData{Value: value}
@@ -307,7 +307,7 @@ func BenchmarkSnapshot_Create(b *testing.B) {
 	writer, _ := NewWriter(Options{Path: tmpDir})
 
 	data := make(map[string]EntryData)
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		data[fmt.Sprintf("key%d", i)] = EntryData{Value: fmt.Sprintf("value%d", i)}
 	}
 
@@ -322,7 +322,7 @@ func BenchmarkSnapshot_Load(b *testing.B) {
 	writer, _ := NewWriter(Options{Path: tmpDir})
 
 	data := make(map[string]EntryData)
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		data[fmt.Sprintf("key%d", i)] = EntryData{Value: fmt.Sprintf("value%d", i)}
 	}
 	_ = writer.Create(data)

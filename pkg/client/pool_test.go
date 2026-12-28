@@ -266,11 +266,9 @@ func TestPool_ConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 	errors := make(chan error, 100)
 
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 10; j++ {
+	for range 10 {
+		wg.Go(func() {
+			for range 10 {
 				conn, err := pool.Get()
 				if err != nil {
 					errors <- err
@@ -282,7 +280,7 @@ func TestPool_ConcurrentAccess(t *testing.T) {
 				}
 				conn.Close()
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -486,11 +484,11 @@ func TestClient_ConcurrentOperations(t *testing.T) {
 	var wg sync.WaitGroup
 	errors := make(chan error, 100)
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				key := "concurrent_" + string(rune('a'+id)) + "_" + string(rune('0'+j))
 				value := "value_" + key
 

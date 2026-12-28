@@ -2,6 +2,7 @@
 package analytics
 
 import (
+	"slices"
 	"sync"
 	"time"
 )
@@ -98,7 +99,7 @@ func (s *SmartScheduler) learn() {
 	s.peakHours = make(map[int]bool)
 	s.optimalHours = make(map[int]bool)
 
-	for hour := 0; hour < 24; hour++ {
+	for hour := range 24 {
 		if rates, ok := hourRate[hour]; ok && len(rates) > 0 {
 			avgRate := average(rates)
 
@@ -216,11 +217,11 @@ func (s *SmartScheduler) GetOptimalCompactionTime() time.Time {
 }
 
 // GetStats returns scheduler statistics
-func (s *SmartScheduler) GetStats() map[string]interface{} {
+func (s *SmartScheduler) GetStats() map[string]any {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	return map[string]interface{}{
+	return map[string]any{
 		"total_compactions":  len(s.history),
 		"peak_hours":         s.peakHours,
 		"optimal_hours":      s.optimalHours,
@@ -250,18 +251,7 @@ func percentile(values []float64, p float64) float64 {
 	}
 
 	// Simple percentile calculation (could use more sophisticated method)
-	sorted := make([]float64, len(values))
-	copy(sorted, values)
-
-	// Simple sort
-	for i := 0; i < len(sorted); i++ {
-		for j := i + 1; j < len(sorted); j++ {
-			if sorted[i] > sorted[j] {
-				sorted[i], sorted[j] = sorted[j], sorted[i]
-			}
-		}
-	}
-
+	sorted := slices.Sorted(slices.Values(values))
 	index := int(float64(len(sorted)-1) * p)
 	return sorted[index]
 }

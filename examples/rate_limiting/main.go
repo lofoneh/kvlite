@@ -79,10 +79,7 @@ func (rl *RateLimiter) FixedWindowLimit(identifier string, limit int, windowSeco
 	}
 
 	allowed := count <= limit
-	remaining := limit - count
-	if remaining < 0 {
-		remaining = 0
-	}
+	remaining := max(limit-count, 0)
 
 	return allowed, remaining, nil
 }
@@ -110,10 +107,7 @@ func (rl *RateLimiter) SlidingWindowLogLimit(identifier string, limit int, windo
 
 	// For demo purposes, use simple window
 	// Real implementation would aggregate counts across the window
-	perSecondLimit := limit / windowSeconds
-	if perSecondLimit < 1 {
-		perSecondLimit = 1
-	}
+	perSecondLimit := max(limit/windowSeconds, 1)
 
 	allowed := count <= perSecondLimit
 	_ = windowStart // Used in full implementation

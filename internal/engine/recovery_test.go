@@ -168,7 +168,7 @@ func TestEngine_AnalyticsMemoryIsBoundedByLiveKeys(t *testing.T) {
 	}
 	defer e.Close()
 
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		e.Get(fmt.Sprintf("missing:%d", i))
 	}
 	if n := trackedKeys(e); n != 0 {
@@ -185,7 +185,7 @@ func TestEngine_AnalyticsMemoryIsBoundedByLiveKeys(t *testing.T) {
 	}
 
 	_ = e.Set("live", "v")
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		_ = e.SetWithTTL(fmt.Sprintf("window:%d", i), "v", time.Millisecond)
 	}
 	time.Sleep(30 * time.Millisecond)

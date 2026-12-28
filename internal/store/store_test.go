@@ -89,11 +89,11 @@ func TestStore_Concurrent(t *testing.T) {
 	iterations := 1000
 
 	// Concurrent writes
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < iterations; j++ {
+			for range iterations {
 				key := "key"
 				value := "value"
 				s.Set(key, value)
@@ -102,25 +102,21 @@ func TestStore_Concurrent(t *testing.T) {
 	}
 
 	// Concurrent reads
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
+	for range 10 {
+		wg.Go(func() {
+			for range iterations {
 				s.Get("key")
 			}
-		}()
+		})
 	}
 
 	// Concurrent deletes
-	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
+	for range 5 {
+		wg.Go(func() {
+			for range iterations {
 				s.Delete("key")
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

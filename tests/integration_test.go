@@ -157,11 +157,11 @@ func TestIntegration_ConcurrentClients(t *testing.T) {
 	errors := make(chan error, 10)
 
 	// Spawn 10 concurrent clients
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		go func(id int) {
 			defer func() { done <- true }()
 
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				key := fmt.Sprintf("key%d_%d", id, j)
 				value := fmt.Sprintf("value%d_%d", id, j)
 
@@ -183,7 +183,7 @@ func TestIntegration_ConcurrentClients(t *testing.T) {
 	}
 
 	// Wait for all clients
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		<-done
 	}
 
@@ -285,7 +285,7 @@ func TestIntegration_Analytics(t *testing.T) {
 	defer ts.close()
 
 	// Generate access pattern
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		ts.sendCommand(t, "SET key1 value1")
 		ts.sendCommand(t, "GET key1")
 	}
