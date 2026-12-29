@@ -52,32 +52,18 @@ func (lm *LockManager) NewLock(name string, ttlSeconds int) *DistributedLock {
 	}
 }
 
-// holder returns the ID of the lock's current holder, or "" if there is none
-func (dl *DistributedLock) holder() (string, error) {
-	id, err := dl.client.Get(dl.key)
-	if errors.Is(err, client.ErrNotFound) {
-		return "", nil
-	}
-	return id, err
-}
-
 // Acquire attempts to acquire the lock
 // Returns true if lock was acquired, false if held by another process
-//
-// This is not safe yet: checking the lock and taking it are two steps, so two
-// processes that do it at the same moment can both succeed.
 func (dl *DistributedLock) Acquire() (bool, error) {
-	holder, err := dl.holder()
+	// NX only stores the value if there is none, so only one process can succeed
+	reply, err := dl.client.Do("SET", dl.key, dl.lockID, "NX", "EX", strconv.Itoa(dl.ttl))
 	if err != nil {
 		return false, err
 	}
-	if holder != "" && holder != dl.lockID {
-		return false, nil // Lock held by someone else
+	if reply == "OK" {
+		return true, nil
 	}
-
-	// Acquire it, or refresh the TTL if it's ours already
-	_, err = dl.client.Do("SETEX", dl.key, strconv.Itoa(dl.ttl), dl.lockID)
-	return err == nil, err
+	return dl.Extend() // it may be ours already
 }
 
 // AcquireWithRetry attempts to acquire the lock with retries
@@ -99,28 +85,25 @@ func (dl *DistributedLock) AcquireWithRetry(maxAttempts int, retryDelay time.Dur
 
 // Release releases the lock (only if we own it)
 func (dl *DistributedLock) Release() (bool, error) {
-	holder, err := dl.holder()
-	if err != nil || holder != dl.lockID {
-		return false, err
-	}
-	reply, err := dl.client.Do("DEL", dl.key)
+	// The lock may have expired and been taken by another process. IFEQ makes the
+	// check and the change one step, so that we never touch their lock.
+	reply, err := dl.client.Do("DELEX", dl.key, "IFEQ", dl.lockID)
 	return reply == int64(1), err
 }
 
 // Extend extends the lock TTL (only if we own it)
 func (dl *DistributedLock) Extend() (bool, error) {
-	holder, err := dl.holder()
-	if err != nil || holder != dl.lockID {
-		return false, err
-	}
-	reply, err := dl.client.Do("EXPIRE", dl.key, strconv.Itoa(dl.ttl))
-	return reply == int64(1), err
+	reply, err := dl.client.Do("SET", dl.key, dl.lockID, "IFEQ", dl.lockID, "EX", strconv.Itoa(dl.ttl))
+	return reply == "OK", err
 }
 
 // IsHeld checks if the lock is currently held (by anyone)
 func (dl *DistributedLock) IsHeld() (bool, string, error) {
-	holder, err := dl.holder()
-	return holder != "", holder, err
+	holder, err := dl.client.Get(dl.key)
+	if errors.Is(err, client.ErrNotFound) {
+		return false, "", nil
+	}
+	return err == nil, holder, err
 }
 
 // Semaphore implements a distributed semaphore
