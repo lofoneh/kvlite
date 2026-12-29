@@ -260,28 +260,31 @@ func TestEngine_BinaryValuesSurviveCompaction(t *testing.T) {
 // On replay the original TTL has passed, but the key was alive when it was
 // extended, so it has to be kept.
 func TestEngine_ExtendedTTLSurvivesReplayAfterOriginalExpiry(t *testing.T) {
+	const ttl = 3 * time.Second // compaction can take over a second on a busy disk
 	for _, compact := range []bool{false, true} {
-		dir := t.TempDir()
-		e := openEngine(t, dir)
-		_ = e.SetWithTTL("k", "v", 200*time.Millisecond)
-		if compact {
-			if err := e.Compact(); err != nil {
-				t.Fatal(err)
+		t.Run(fmt.Sprintf("compact=%v", compact), func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			e := openEngine(t, dir)
+			_ = e.SetWithTTL("k", "v", ttl)
+			if compact {
+				if err := e.Compact(); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		if ok, err := e.Expire("k", time.Hour); !ok || err != nil {
-			t.Fatalf("Expire = %v, %v", ok, err)
-		}
-		time.Sleep(250 * time.Millisecond)
+			if ok, err := e.Expire("k", time.Hour); !ok || err != nil {
+				t.Fatalf("Expire = %v, %v", ok, err)
+			}
+			time.Sleep(ttl + 50*time.Millisecond)
 
-		e = restart(t, e, dir)
-		if got, ok := e.Get("k"); !ok || got != "v" {
-			t.Errorf("compacted=%v: key was lost", compact)
-		}
-		e.Close()
+			e = restart(t, e, dir)
+			defer e.Close()
+			if got, ok := e.Get("k"); !ok || got != "v" {
+				t.Error("key was lost")
+			}
+		})
 	}
 }
-
 func TestEngine_ExpireDoesNotRewriteTheValue(t *testing.T) {
 	e := openEngine(t, t.TempDir())
 	defer e.Close()
