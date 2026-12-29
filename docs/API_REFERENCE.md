@@ -551,7 +551,7 @@ kvlite's own version is in `kvlite_version`.
 # Server
 redis_version:6.0.0
 redis_mode:standalone
-kvlite_version:0.6.0
+kvlite_version:0.7.0
 ...
 ```
 

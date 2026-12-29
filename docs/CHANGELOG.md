@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.7.0] - 2026-12-29
 
 ### Added
 - **Redis protocol.** `redis-cli` and Redis client libraries now work with kvlite,
@@ -50,7 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MSET` and `DEL` change all keys at the same moment, and after a crash either all
   of the changes are there or none
 - `EXPIRE` with a TTL that isn't positive deletes the key instead of failing
-- Data files can only be read by the user running the server
+- Data files can only be read by the user running the server. Run `chmod 700` on a
+  data directory from an older version.
 - docker-compose publishes the port only to the same machine
 - `EXPIRE` and `PERSIST` log only the new expiration, not the whole value
 - A clean shutdown flushes the log to disk

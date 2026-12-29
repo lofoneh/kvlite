@@ -6,7 +6,7 @@
 BINARY_NAME=kvlite.exe
 BINARY_DIR=bin
 CLIENT_NAME=test_client
-VERSION=0.6.0
+VERSION=0.7.0
 
 # Go parameters
 GOCMD=go
