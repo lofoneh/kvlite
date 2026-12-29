@@ -148,6 +148,8 @@ machines connect, set a password. See [Security](docs/SECURITY.md).
   --port 6380 \
   --max-connections 1000 \
   --idle-timeout 5m \
+  --max-memory 512mb \
+  --eviction-policy allkeys-lru \
   --password-file ./password \
   --tls-cert ./cert.pem --tls-key ./key.pem \
   --wal-path ./data \
@@ -162,9 +164,29 @@ machines connect, set a password. See [Security](docs/SECURITY.md).
 | `KVLITE_HOST` | Bind address | `localhost` |
 | `KVLITE_PORT` | Listen port | `6380` |
 | `KVLITE_MAX_CONNECTIONS` | Connection limit (0=unlimited) | `0` |
+| `KVLITE_MAX_MEMORY` | [Memory limit](#memory-limit), for example `512mb` or `2gb` | unlimited |
+| `KVLITE_EVICTION_POLICY` | `allkeys-lru` or `noeviction` | `allkeys-lru` |
 | `KVLITE_PASSWORD` | Password that clients must send | none |
 | `KVLITE_TLS_CERT` | Certificate file (PEM) | none |
 | `KVLITE_TLS_KEY` | Private key file (PEM) | none |
+
+### Memory Limit
+
+All data has to fit into memory. With `--max-memory`, kvlite makes room for new
+data when the limit is reached, depending on `--eviction-policy`:
+
+- `allkeys-lru` (default) removes keys that haven't been read or written for a long
+  time. Use this for caches.
+- `noeviction` keeps everything. Writes that need more memory fail with an `OOM`
+  error, while reading and deleting still work. Use this if no data may be lost.
+
+The limit covers keys, values and what is stored about them. The process needs more:
+**plan for twice the limit**, for example a container with 1 GB for
+`--max-memory 512mb`, and more if many clients read large values at once. If you
+lower the limit, the next start still has to load all data before it can remove some.
+
+`INFO memory` shows how much is used, and `evicted_keys` in `INFO stats` how many
+keys were removed.
 
 ## Architecture
 

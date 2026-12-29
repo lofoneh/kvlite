@@ -2,6 +2,7 @@
 package api
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -11,10 +12,12 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lofoneh/kvlite/internal/config"
 	"github.com/lofoneh/kvlite/internal/engine"
 	"github.com/lofoneh/kvlite/internal/resp"
 	"github.com/lofoneh/kvlite/internal/store"
@@ -27,6 +30,7 @@ const (
 	errNoAnalytics  resp.Error = "ERR analytics is not enabled"
 	errTooManyConns resp.Error = "ERR max number of clients reached"
 	errNoAuth       resp.Error = "NOAUTH Authentication required."
+	errOutOfMemory  resp.Error = "OOM command not allowed when used memory > 'maxmemory'."
 	errWrongPass    resp.Error = "WRONGPASS invalid username-password pair or user is disabled."
 )
 
@@ -180,6 +184,10 @@ func (c *session) wrongArgs(name string) {
 }
 
 func (c *session) fail(err error) {
+	if errors.Is(err, engine.ErrOutOfMemory) {
+		c.w.Error(errOutOfMemory)
+		return
+	}
 	c.w.Error(resp.Error("ERR " + err.Error()))
 }
 
@@ -661,7 +669,7 @@ func (s *Server) command(c *session, args []string) {
 // info replies in the format of Redis, which clients parse, for example to
 // check whether the server is still loading its data.
 func (s *Server) info(c *session, args []string) {
-	stats := s.engine.CompactionStats()
+	stats, memory := s.engine.CompactionStats(), s.engine.Memory()
 	_, walErr := s.engine.WALSize()
 	_, port, _ := net.SplitHostPort(s.Addr())
 
@@ -682,6 +690,14 @@ func (s *Server) info(c *session, args []string) {
 			fmt.Sprintf("connected_clients:%d", s.activeConns.Load()),
 			fmt.Sprintf("maxclients:%d", s.cfg.MaxConnections),
 		}},
+		{"Memory", []string{
+			fmt.Sprintf("used_memory:%d", memory.Used),
+			"used_memory_human:" + humanSize(memory.Used),
+			fmt.Sprintf("used_memory_rss:%d", processMemory()),
+			fmt.Sprintf("maxmemory:%d", memory.Limit),
+			"maxmemory_human:" + humanSize(memory.Limit),
+			"maxmemory_policy:" + s.evictionPolicy(),
+		}},
 		{"Persistence", []string{
 			"loading:0", // connections are only accepted after loading
 			fmt.Sprintf("wal_healthy:%d", toInt(walErr == nil)),
@@ -690,6 +706,7 @@ func (s *Server) info(c *session, args []string) {
 		}},
 		{"Stats", []string{
 			fmt.Sprintf("expired_keys:%d", stats["ttl_total_expired"]),
+			fmt.Sprintf("evicted_keys:%d", memory.Evicted),
 		}},
 		{"Keyspace", nil},
 	}
@@ -711,6 +728,30 @@ func (s *Server) info(c *session, args []string) {
 		}
 	}
 	c.w.Bulk(b.String())
+}
+
+// processMemory returns how much memory the whole process gets from the system
+func processMemory() uint64 {
+	samples := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
+	metrics.Read(samples)
+	return samples[0].Value.Uint64() - samples[1].Value.Uint64()
+}
+
+// humanSize formats a number of bytes as Redis does, for example 1.50M
+func humanSize(n int64) string {
+	const units = "KMGTPE"
+	if n < 1<<10 {
+		return fmt.Sprintf("%dB", n)
+	}
+	size, unit := float64(n)/(1<<10), 0
+	for ; size >= 1<<10; unit++ {
+		size /= 1 << 10
+	}
+	return fmt.Sprintf("%.2f%c", size, units[unit])
+}
+
+func (s *Server) evictionPolicy() string {
+	return cmp.Or(s.cfg.EvictionPolicy, config.EvictLRU)
 }
 
 func wantsSection(wanted []string, name string) bool {
@@ -737,6 +778,10 @@ func (s *Server) config(c *session, args []string) {
 			found = append(found, name, strconv.Itoa(s.cfg.Port))
 		case "max_connections", "maxclients":
 			found = append(found, name, strconv.Itoa(s.cfg.MaxConnections))
+		case "maxmemory":
+			found = append(found, name, strconv.FormatInt(s.engine.Memory().Limit, 10))
+		case "maxmemory-policy":
+			found = append(found, name, s.evictionPolicy())
 		case "appendonly": // redis-benchmark asks for this and save
 			found = append(found, name, "yes")
 		case "save":
@@ -758,13 +803,16 @@ func (s *Server) clear(c *session, args []string) {
 }
 
 func (s *Server) stats(c *session, _ []string) {
-	stats := s.engine.CompactionStats()
+	stats, memory := s.engine.CompactionStats(), s.engine.Memory()
 	fields := []struct {
 		name  string
 		value any
 	}{
 		{"keys", int64(s.engine.Len())},
 		{"connections", int64(s.activeConns.Load())},
+		{"memory", memory.Used},
+		{"memory_limit", memory.Limit},
+		{"evicted", memory.Evicted},
 		{"wal_size", stats["wal_size"]},
 		{"wal_entries", stats["wal_entries"]},
 		{"needs_compaction", toInt(stats["needs_compaction"].(bool))},

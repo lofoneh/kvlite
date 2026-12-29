@@ -104,7 +104,8 @@ Certificates for clients aren't supported, so a password is still needed.
   Most client libraries reconnect on their own.
 
 Before a client has logged in, its commands are limited to 16 KB, so it can't use much
-memory.
+memory. After that, `--max-memory` limits how much data clients can store. See
+[Memory Limit](../README.md#memory-limit).
 
 ## Data files
 

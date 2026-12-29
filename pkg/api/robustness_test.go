@@ -73,6 +73,7 @@ func TestServer_LargePipelineDoesNotDeadlock(t *testing.T) {
 	defer c.Close()
 	value := strings.Repeat("v", 500)
 	c.do("SET value " + value)
+	_ = c.SetDeadline(time.Now().Add(2 * time.Minute)) // slow with the race detector on a busy machine
 
 	// 6 MB of commands and 100 MB of replies, far more than fits in the
 	// network buffers.

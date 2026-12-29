@@ -43,7 +43,7 @@ func crash(t *testing.T, dir string) string {
 func contents(e *Engine) map[string]store.Entry {
 	all := map[string]store.Entry{}
 	for _, ke := range e.store.Entries() {
-		all[ke.Key] = *ke.Entry
+		all[ke.Key] = store.Entry{Value: ke.Entry.Value, ExpiresAt: ke.Entry.ExpiresAt}
 	}
 	return all
 }

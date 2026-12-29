@@ -200,10 +200,8 @@ Tests for TTL manager:
 
 Tests for analytics tracker:
 
-- `TestNewTracker` - Tracker initialization
 - `TestRecordRead` / `TestRecordWrite` - Access recording
 - `TestGetStats` - Stats retrieval
-- `TestCircularBuffer` - Buffer overflow handling
 - `TestGetHotKeys` / `TestGetColdKeys` - Key classification
 - `TestSuggestTTL` - TTL suggestions
 - `TestDetectAnomalies` - Anomaly detection

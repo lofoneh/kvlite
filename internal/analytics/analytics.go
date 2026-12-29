@@ -7,77 +7,72 @@ import (
 	"time"
 )
 
-// KeyStats tracks statistics for a single key
+// KeyStats are the statistics of a single key
 type KeyStats struct {
-	Key           string
-	Reads         int64
-	Writes        int64
-	LastAccess    time.Time
-	CreatedAt     time.Time
-	AccessHistory []time.Time // Last N accesses (circular buffer)
-	historyIndex  int         // Current position in circular buffer
+	Key        string
+	Reads      int64
+	Writes     int64
+	LastAccess time.Time
+	CreatedAt  time.Time
+}
+
+// counters is what the tracker keeps for each key. There can be millions, so
+// it has to be small.
+type counters struct {
+	reads, writes         int64
+	lastAccess, createdAt int64 // Unix nanoseconds
+}
+
+// BytesPerKey is roughly how much memory the tracker needs for each key: the
+// counters and a slot in the map, which is about half empty when keys come and
+// go. The key itself is shared with the store.
+const BytesPerKey = 100
+
+func (c *counters) stats(key string) *KeyStats {
+	return &KeyStats{
+		Key:        key,
+		Reads:      c.reads,
+		Writes:     c.writes,
+		LastAccess: time.Unix(0, c.lastAccess),
+		CreatedAt:  time.Unix(0, c.createdAt),
+	}
 }
 
 // Tracker tracks access patterns for all keys
 type Tracker struct {
 	mu               sync.RWMutex
-	stats            map[string]*KeyStats
-	maxHistorySize   int
+	keys             map[string]*counters
 	totalReads       int64
 	totalWrites      int64
 	anomalyThreshold float64 // Threshold for anomaly detection
 }
 
 // NewTracker creates a new analytics tracker
-func NewTracker(maxHistorySize int) *Tracker {
-	if maxHistorySize <= 0 {
-		maxHistorySize = 100 // Default: keep last 100 accesses
-	}
-
+func NewTracker() *Tracker {
 	return &Tracker{
-		stats:            make(map[string]*KeyStats),
-		maxHistorySize:   maxHistorySize,
+		keys:             make(map[string]*counters),
 		anomalyThreshold: 3.0, // 3x standard deviation
 	}
 }
 
-// recordAccess handles the common logic for recording access with circular buffer
-func (t *Tracker) recordAccess(key string, isWrite bool) {
-	stats, exists := t.stats[key]
+// recordAccess returns the counters of a key that is being accessed
+func (t *Tracker) recordAccess(key string) *counters {
+	now := time.Now().UnixNano()
+	c, exists := t.keys[key]
 	if !exists {
-		stats = &KeyStats{
-			Key:       key,
-			CreatedAt: time.Now(),
-			// AccessHistory grows as needed: most keys are accessed rarely, and
-			// a full buffer costs 24 bytes per slot.
-		}
-		t.stats[key] = stats
+		c = &counters{createdAt: now}
+		t.keys[key] = c
 	}
-
-	if isWrite {
-		stats.Writes++
-		t.totalWrites++
-	} else {
-		stats.Reads++
-		t.totalReads++
-	}
-
-	stats.LastAccess = time.Now()
-
-	// Use circular buffer to avoid slice reallocation
-	if len(stats.AccessHistory) < t.maxHistorySize {
-		stats.AccessHistory = append(stats.AccessHistory, time.Now())
-	} else {
-		stats.AccessHistory[stats.historyIndex] = time.Now()
-		stats.historyIndex = (stats.historyIndex + 1) % t.maxHistorySize
-	}
+	c.lastAccess = now
+	return c
 }
 
 // RecordRead records a read operation
 func (t *Tracker) RecordRead(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.recordAccess(key, false)
+	t.recordAccess(key).reads++
+	t.totalReads++
 }
 
 // RecordMiss counts a read of a key that doesn't exist, without tracking the key
@@ -91,7 +86,12 @@ func (t *Tracker) RecordMiss() {
 func (t *Tracker) RecordWrite(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.recordAccess(key, true)
+	c := t.recordAccess(key)
+	c.writes++
+	// The store now has this copy of the key. Use the same one, so that the old
+	// copy can be freed.
+	t.keys[key] = c
+	t.totalWrites++
 }
 
 // GetStats returns stats for a specific key
@@ -99,17 +99,11 @@ func (t *Tracker) GetStats(key string) *KeyStats {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	stats, exists := t.stats[key]
+	c, exists := t.keys[key]
 	if !exists {
 		return nil
 	}
-
-	// Return a copy to avoid race conditions
-	statsCopy := *stats
-	statsCopy.AccessHistory = make([]time.Time, len(stats.AccessHistory))
-	copy(statsCopy.AccessHistory, stats.AccessHistory)
-
-	return &statsCopy
+	return c.stats(key)
 }
 
 // GetHotKeys returns the N most accessed keys
@@ -122,12 +116,9 @@ func (t *Tracker) GetHotKeys(n int) []*KeyStats {
 		totalAccess int64
 	}
 
-	accesses := make([]keyAccess, 0, len(t.stats))
-	for key, stats := range t.stats {
-		accesses = append(accesses, keyAccess{
-			key:         key,
-			totalAccess: stats.Reads + stats.Writes,
-		})
+	accesses := make([]keyAccess, 0, len(t.keys))
+	for key, c := range t.keys {
+		accesses = append(accesses, keyAccess{key, c.reads + c.writes})
 	}
 
 	// Sort by total access count
@@ -136,19 +127,11 @@ func (t *Tracker) GetHotKeys(n int) []*KeyStats {
 	})
 
 	// Return top N
-	if n > len(accesses) {
-		n = len(accesses)
+	result := make([]*KeyStats, min(n, len(accesses)))
+	for i := range result {
+		key := accesses[i].key
+		result[i] = t.keys[key].stats(key)
 	}
-
-	result := make([]*KeyStats, n)
-	for i := 0; i < n; i++ {
-		stats := t.stats[accesses[i].key]
-		statsCopy := *stats
-		statsCopy.AccessHistory = make([]time.Time, len(stats.AccessHistory))
-		copy(statsCopy.AccessHistory, stats.AccessHistory)
-		result[i] = &statsCopy
-	}
-
 	return result
 }
 
@@ -157,18 +140,13 @@ func (t *Tracker) GetColdKeys(threshold time.Duration) []*KeyStats {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	cutoff := time.Now().Add(-threshold)
+	cutoff := time.Now().Add(-threshold).UnixNano()
 	result := make([]*KeyStats, 0)
-
-	for _, stats := range t.stats {
-		if stats.LastAccess.Before(cutoff) {
-			statsCopy := *stats
-			statsCopy.AccessHistory = make([]time.Time, len(stats.AccessHistory))
-			copy(statsCopy.AccessHistory, stats.AccessHistory)
-			result = append(result, &statsCopy)
+	for key, c := range t.keys {
+		if c.lastAccess < cutoff {
+			result = append(result, c.stats(key))
 		}
 	}
-
 	return result
 }
 
@@ -178,17 +156,11 @@ func (t *Tracker) GetReadWriteRatio(key string) (float64, int64, int64) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	stats, exists := t.stats[key]
+	c, exists := t.keys[key]
 	if !exists {
 		return 0, 0, 0
 	}
-
-	if stats.Writes == 0 {
-		return float64(stats.Reads), stats.Reads, stats.Writes
-	}
-
-	ratio := float64(stats.Reads) / float64(stats.Writes)
-	return ratio, stats.Reads, stats.Writes
+	return float64(c.reads) / float64(max(c.writes, 1)), c.reads, c.writes
 }
 
 // SuggestTTL suggests a TTL based on access patterns
@@ -225,26 +197,23 @@ func (t *Tracker) DetectAnomalies() []string {
 
 	anomalies := make([]string, 0)
 
-	if len(t.stats) == 0 {
+	if len(t.keys) == 0 {
 		return anomalies
 	}
 
 	// Calculate average access rate
 	var totalAccess int64
-	for _, stats := range t.stats {
-		totalAccess += stats.Reads + stats.Writes
+	for _, c := range t.keys {
+		totalAccess += c.reads + c.writes
 	}
-
-	avgAccess := float64(totalAccess) / float64(len(t.stats))
+	avgAccess := float64(totalAccess) / float64(len(t.keys))
 
 	// Find keys with unusually high access
-	for key, stats := range t.stats {
-		keyAccess := float64(stats.Reads + stats.Writes)
-		if keyAccess > avgAccess*t.anomalyThreshold {
+	for key, c := range t.keys {
+		if float64(c.reads+c.writes) > avgAccess*t.anomalyThreshold {
 			anomalies = append(anomalies, key)
 		}
 	}
-
 	return anomalies
 }
 
@@ -261,7 +230,7 @@ func (t *Tracker) GetGlobalStats() map[string]any {
 	}
 
 	return map[string]any{
-		"total_keys":       len(t.stats),
+		"total_keys":       len(t.keys),
 		"total_reads":      t.totalReads,
 		"total_writes":     t.totalWrites,
 		"read_write_ratio": readWriteRatio,
@@ -273,7 +242,7 @@ func (t *Tracker) Reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	t.stats = make(map[string]*KeyStats)
+	t.keys = make(map[string]*counters)
 	t.totalReads = 0
 	t.totalWrites = 0
 }
@@ -283,7 +252,7 @@ func (t *Tracker) RemoveKey(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	delete(t.stats, key)
+	delete(t.keys, key)
 }
 
 // RetainKeys removes statistics for every key that keep returns false for.
@@ -292,9 +261,9 @@ func (t *Tracker) RetainKeys(keep func(key string) bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	for key := range t.stats {
+	for key := range t.keys {
 		if !keep(key) {
-			delete(t.stats, key)
+			delete(t.keys, key)
 		}
 	}
 }
