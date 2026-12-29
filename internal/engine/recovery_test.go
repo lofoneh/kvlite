@@ -120,14 +120,14 @@ func TestEngine_ExpireSurvivesRestart(t *testing.T) {
 func TestEngine_PersistSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	e := openEngine(t, dir)
-	_ = e.SetWithTTL("k", "v", 50*time.Millisecond)
+	_ = e.SetWithTTL("k", "v", time.Second)
 	if ok, err := e.Persist("k"); !ok || err != nil {
 		t.Fatalf("Persist = %v, %v", ok, err)
 	}
 	if ok, err := e.Persist("k"); ok || err != nil {
 		t.Errorf("Persist without a TTL = %v, %v; want false", ok, err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(1050 * time.Millisecond)
 
 	e = restart(t, e, dir)
 	defer e.Close()
