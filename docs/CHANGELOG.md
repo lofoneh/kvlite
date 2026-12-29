@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   4 KB for keys that are used often
 - Compaction frees keys that were deleted or replaced while it runs earlier
 - Memory is freed after deleting many keys
+- Expired keys are found without looking at all others. With a million keys that have
+  a TTL, all clients had to wait for a quarter of a second or more, every second
+- `DBSIZE`, `INFO`, `STATS` and `HEALTH` no longer take longer the more keys there are
+- Commands keep running while many keys expire at the same time
 
 ---
 
