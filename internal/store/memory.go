@@ -1,12 +1,19 @@
 // internal/store/memory.go
 package store
 
-import "math/rand/v2"
+import (
+	"math/rand/v2"
+	"time"
+)
 
 const (
 	// entryOverhead is the memory of an entry besides its key and value: the
 	// Entry itself, and on average its slot in a map that is partly empty
 	entryOverhead = 80
+
+	// expiryOverhead is what an entry with a TTL needs in an expiryHeap, which
+	// also has some free space
+	expiryOverhead = 32
 
 	// evictionSample is how many entries are compared to find one that hasn't
 	// been used for long. Keeping all of them in order would cost more memory and
@@ -15,8 +22,12 @@ const (
 )
 
 // size estimates how much memory an entry uses
-func (s *Store) size(key, value string) int64 {
-	return entryOverhead + s.ExtraPerKey + allocated(len(key)) + allocated(len(value))
+func (s *Store) size(key string, entry *Entry) int64 {
+	size := entryOverhead + s.ExtraPerKey + allocated(len(key)) + allocated(len(entry.Value))
+	if entry.ExpiresAt != 0 {
+		size += expiryOverhead
+	}
+	return size
 }
 
 // allocated estimates how much memory Go reserves for n bytes. It has blocks of
@@ -42,7 +53,7 @@ func (s *Store) MakeRoom(entries []KeyEntry, limit int64, evict bool) (evicted [
 
 	most := s.memory
 	for _, e := range entries {
-		most += s.size(e.Key, e.Entry.Value)
+		most += s.size(e.Key, e.Entry)
 	}
 	if most <= limit {
 		return nil, true
@@ -53,9 +64,9 @@ func (s *Store) MakeRoom(entries []KeyEntry, limit int64, evict bool) (evicted [
 	for _, e := range entries {
 		previous, seen := sizes[e.Key] // a key can be given twice
 		if old, ok := s.bucket(e.Key).entries[e.Key]; ok && !seen {
-			before += s.size(e.Key, old.Value)
+			before += s.size(e.Key, old)
 		}
-		sizes[e.Key] = s.size(e.Key, e.Entry.Value)
+		sizes[e.Key] = s.size(e.Key, e.Entry)
 		total += sizes[e.Key] - previous
 	}
 
@@ -86,7 +97,7 @@ func (s *Store) evict(n int64, keep map[string]int64) []KeyEntry {
 		}
 		s.remove(s.bucket(key), key, entry)
 		evicted = append(evicted, KeyEntry{key, entry})
-		n -= s.size(key, entry.Value)
+		n -= s.size(key, entry)
 	}
 	return evicted
 }
@@ -97,18 +108,21 @@ func (s *Store) evict(n int64, keep map[string]int64) []KeyEntry {
 func (s *Store) leastUsed(keep map[string]int64) (oldestKey string, oldest *Entry) {
 	// Hashing already puts keys into random buckets, so neighbours are as good
 	// as a random choice
-	first, seen := rand.IntN(numBuckets), 0
+	first, seen, now := rand.IntN(numBuckets), 0, time.Now().UnixNano()
 	for i := range numBuckets {
-		for key, entry := range s.buckets[(first+i)%numBuckets].entries {
-			expired := entry.IsExpired()
-			if oldest == nil || expired || entry.lastUsed < oldest.lastUsed {
+		b := &s.buckets[(first+i)%numBuckets]
+		if e, expired := b.expiring.first(now); expired {
+			if _, ok := keep[e.Key]; !ok {
+				return e.Key, e.Entry
+			}
+		}
+		for key, entry := range b.entries {
+			// Comparing how long ago it was still works after the clock overflows
+			if oldest == nil || s.clock-entry.lastUsed > s.clock-oldest.lastUsed {
 				if _, ok := keep[key]; ok {
 					continue
 				}
 				oldestKey, oldest = key, entry
-			}
-			if expired {
-				return oldestKey, oldest
 			}
 			if seen++; seen == evictionSample {
 				return oldestKey, oldest

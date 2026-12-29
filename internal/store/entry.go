@@ -12,7 +12,9 @@ type Entry struct {
 	Value     string
 	ExpiresAt int64 // Unix nanoseconds, 0 means no expiration
 
-	lastUsed uint64 // value of Store.clock. Needs the store lock.
+	// These need the store lock
+	lastUsed uint32 // value of Store.clock
+	position uint32 // in the expiryHeap of its bucket, if it has a TTL
 }
 
 // NewEntry creates a new entry without TTL
@@ -25,10 +27,11 @@ func NewEntry(value string) *Entry {
 
 // IsExpired checks if the entry has expired
 func (e *Entry) IsExpired() bool {
-	if e.ExpiresAt == 0 {
-		return false
-	}
-	return time.Now().UnixNano() > e.ExpiresAt
+	return e.ExpiresAt != 0 && e.expiredAt(time.Now().UnixNano())
+}
+
+func (e *Entry) expiredAt(now int64) bool {
+	return e.ExpiresAt != 0 && now > e.ExpiresAt
 }
 
 // TTL returns the remaining time to live

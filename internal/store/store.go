@@ -26,12 +26,13 @@ type Store struct {
 	seed    maphash.Seed
 	buckets [numBuckets]bucket
 	memory  int64  // of all entries, including expired ones
-	clock   uint64 // counts uses of entries, to know which were used last
+	clock   uint32 // counts uses of entries, to know which were used last
 }
 
 type bucket struct {
-	entries map[string]*Entry // nil until first used
-	peak    int               // most entries since the map was created
+	entries  map[string]*Entry // nil until first used
+	peak     int               // most entries since the map was created
+	expiring expiryHeap        // the entries that have a TTL
 }
 
 // New creates a new Store instance
@@ -46,21 +47,34 @@ func (s *Store) bucket(key string) *bucket {
 // put adds or replaces an entry. The caller must hold the write lock.
 func (s *Store) put(key string, entry *Entry) {
 	b := s.bucket(key)
-	if old, ok := b.entries[key]; ok {
-		s.memory -= s.size(key, old.Value)
+	old, replaced := b.entries[key]
+	if replaced {
+		s.memory -= s.size(key, old)
 	} else if b.entries == nil {
 		b.entries = make(map[string]*Entry)
 	}
 	b.entries[key] = entry
 	b.peak = max(b.peak, len(b.entries))
-	s.memory += s.size(key, entry.Value)
+	s.memory += s.size(key, entry)
 	s.use(entry)
+
+	switch had, has := replaced && old.ExpiresAt != 0, entry.ExpiresAt != 0; {
+	case had && has:
+		b.expiring.settle(int(old.position), KeyEntry{key, entry})
+	case had:
+		b.expiring.remove(int(old.position))
+	case has:
+		b.expiring.add(KeyEntry{key, entry})
+	}
 }
 
 // remove deletes an entry. The caller must hold the write lock.
 func (s *Store) remove(b *bucket, key string, entry *Entry) {
 	delete(b.entries, key)
-	s.memory -= s.size(key, entry.Value)
+	s.memory -= s.size(key, entry)
+	if entry.ExpiresAt != 0 {
+		b.expiring.remove(int(entry.position))
+	}
 
 	// Maps keep their memory when entries are deleted, so replace one that is
 	// much too large
@@ -80,9 +94,10 @@ func (s *Store) use(entry *Entry) {
 // live iterates over all non-expired entries. The caller must hold the lock.
 func (s *Store) live() iter.Seq2[string, *Entry] {
 	return func(yield func(string, *Entry) bool) {
+		now := time.Now().UnixNano()
 		for i := range s.buckets {
 			for key, entry := range s.buckets[i].entries {
-				if !entry.IsExpired() && !yield(key, entry) {
+				if !entry.expiredAt(now) && !yield(key, entry) {
 					return
 				}
 			}
@@ -219,9 +234,9 @@ func (s *Store) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	count := 0
-	for range s.live() {
-		count++
+	now, count := time.Now().UnixNano(), 0
+	for i := range s.buckets {
+		count += len(s.buckets[i].entries) - s.buckets[i].expiring.expired(now, 0)
 	}
 	return count
 }
@@ -269,25 +284,6 @@ func (s *Store) Entries() []KeyEntry {
 		entries = append(entries, KeyEntry{key, entry})
 	}
 	return entries
-}
-
-// DeleteExpired removes all expired keys
-// Returns the number of keys deleted
-func (s *Store) DeleteExpired() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	deleted := 0
-	for i := range s.buckets {
-		b := &s.buckets[i]
-		for key, entry := range b.entries {
-			if entry.IsExpired() {
-				s.remove(b, key, entry)
-				deleted++
-			}
-		}
-	}
-	return deleted
 }
 
 // Keys returns all non-expired keys matching the pattern

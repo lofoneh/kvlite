@@ -15,7 +15,7 @@ func counted(s *Store) int64 {
 	total := int64(0)
 	for i := range s.buckets {
 		for key, entry := range s.buckets[i].entries {
-			total += s.size(key, entry.Value)
+			total += s.size(key, entry)
 		}
 	}
 	return total
