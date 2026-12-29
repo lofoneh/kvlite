@@ -4,20 +4,21 @@ Complete reference for all kvlite commands.
 
 ## Connection
 
-kvlite uses a simple text-based protocol over TCP. Connect using any TCP client:
+kvlite speaks the Redis protocol (RESP), so you can use `redis-cli` or any Redis
+client library:
 
 ```bash
-nc localhost 6380
-telnet localhost 6380
+redis-cli -p 6380
 ```
 
-### Protocol Format
+The examples on this page show what `redis-cli` prints. Command names can be
+written in any case.
 
-- Commands are sent as single lines terminated by `\n`
-- Responses are also line-terminated
-- Success responses start with `+` (e.g., `+OK`)
-- Error responses start with `-ERR`
-- Integer responses are plain numbers (e.g., `1`, `0`, `-1`)
+If the server has a password, enter `AUTH password` first, or set the environment
+variable `REDISCLI_AUTH`. See [Security](SECURITY.md).
+
+For the protocol itself, and for connecting without a Redis client, see
+[Protocol](#protocol).
 
 ---
 
@@ -25,647 +26,627 @@ telnet localhost 6380
 
 ### SET
 
-Store a key-value pair.
+Store a value. This replaces an existing value and removes its TTL.
 
 ```
-SET key value
+SET key value [NX | XX | IFEQ expected | IFNE expected] [GET]
+    [EX seconds | PX milliseconds | EXAT time | PXAT time | KEEPTTL]
 ```
 
-**Arguments:**
-- `key` - The key name
-- `value` - The value to store (can contain spaces)
+Keys and values can contain any bytes.
 
-**Returns:** `+OK` on success
+| Option | Meaning |
+|--------|---------|
+| `NX` | Only store the value if the key doesn't exist |
+| `XX` | Only store the value if the key exists |
+| `IFEQ expected` | Only store the value if the current one is `expected` |
+| `IFNE expected` | Only store the value if the current one isn't `expected`, or the key doesn't exist |
+| `GET` | Return the old value |
+| `EX`, `PX` | Expire after this many seconds or milliseconds |
+| `EXAT`, `PXAT` | Expire at this Unix time in seconds or milliseconds |
+| `KEEPTTL` | Keep the current TTL |
 
-**Example:**
+No other client can change the key between the check and the change.
+
+**Returns:** `OK`, or nil if the condition isn't met. With `GET`, the old value, or
+nil if there was none, whether or not the new one was stored.
+
+**Errors:** `ERR invalid expire time in 'set' command` if the time isn't positive,
+or is over 100 years away
+
 ```
-SET greeting Hello World
-+OK
+> SET greeting "Hello World"
+OK
+> SET greeting "Hi" NX
+(nil)
+> SET session user123 EX 3600
+OK
 ```
+
+#### Example: a lock
+
+```
+> SET lock:report worker-1 NX EX 30             # take it, for up to 30 seconds
+OK
+> SET lock:report worker-2 NX EX 30             # nobody else can
+(nil)
+> SET lock:report worker-1 IFEQ worker-1 EX 30  # keep it for longer
+OK
+> DELEX lock:report IFEQ worker-1               # release it, if it's still ours
+(integer) 1
+```
+
+Use a value that is unique to each attempt. [examples/locks](../examples/locks/)
+has the complete code in Go.
+
+---
+
+### SETNX
+
+Store a value if the key doesn't exist, like `SET key value NX`.
+
+```
+SETNX key value
+```
+
+**Returns:** `1` if the value was stored, `0` if not
 
 ---
 
 ### GET
 
-Retrieve a value by key.
+Retrieve a value.
 
 ```
 GET key
 ```
 
-**Arguments:**
-- `key` - The key to retrieve
+**Returns:** The value, or nil if the key doesn't exist
 
-**Returns:**
-- The value if key exists
-- `-ERR key not found` if key doesn't exist
-
-**Example:**
 ```
-GET greeting
-Hello World
-
-GET missing
--ERR key not found
+> GET greeting
+"Hello World"
+> GET missing
+(nil)
 ```
 
 ---
 
-### DELETE / DEL
+### GETDEL
 
-Remove a key.
-
-```
-DELETE key
-DEL key
-```
-
-**Arguments:**
-- `key` - The key to delete
-
-**Returns:**
-- `+OK` if key was deleted
-- `-ERR key not found` if key doesn't exist
-
-**Example:**
-```
-DELETE greeting
-+OK
-```
-
----
-
-### EXISTS
-
-Check if a key exists.
+Retrieve a value and delete the key.
 
 ```
-EXISTS key
+GETDEL key
 ```
 
-**Arguments:**
-- `key` - The key to check
-
-**Returns:**
-- `1` if key exists
-- `0` if key doesn't exist
-
-**Example:**
-```
-EXISTS greeting
-1
-
-EXISTS missing
-0
-```
+**Returns:** The value, or nil if the key doesn't exist
 
 ---
 
 ### APPEND
 
-Append a value to an existing string.
+Add to the end of a value, or store it if the key doesn't exist. An existing TTL
+is kept.
 
 ```
 APPEND key value
 ```
 
-**Arguments:**
-- `key` - The key to append to
-- `value` - The value to append
+**Returns:** The new length of the value in bytes
 
-**Returns:** The length of the string after appending. An existing TTL is kept.
-
-**Example:**
 ```
-SET msg Hello
-+OK
-
-APPEND msg " World"
-11
-
-GET msg
-Hello World
+> SET msg Hello
+OK
+> APPEND msg " World"
+(integer) 11
 ```
 
 ---
 
 ### STRLEN
 
-Get the length of a string value.
+Get the length of a value in bytes.
 
 ```
 STRLEN key
 ```
 
-**Arguments:**
-- `key` - The key to check
-
-**Returns:**
-- The string length
-- `0` if key doesn't exist
-
-**Example:**
-```
-SET name Alice
-+OK
-
-STRLEN name
-5
-
-STRLEN missing
-0
-```
+**Returns:** The length, or `0` if the key doesn't exist
 
 ---
-
-## Counter Commands
-
-### INCR
-
-Increment a counter by 1.
-
-```
-INCR key
-```
-
-**Arguments:**
-- `key` - The key to increment (creates with value 1 if doesn't exist)
-
-**Returns:** The new value after incrementing. An existing TTL is kept.
-
-**Errors:** `-ERR value is not an integer` if value isn't numeric
-
-**Example:**
-```
-INCR counter
-1
-
-INCR counter
-2
-
-SET text hello
-+OK
-
-INCR text
--ERR value is not an integer
-```
-
----
-
-### DECR
-
-Decrement a counter by 1.
-
-```
-DECR key
-```
-
-**Arguments:**
-- `key` - The key to decrement (creates with value -1 if doesn't exist)
-
-**Returns:** The new value after decrementing. An existing TTL is kept.
-
-**Errors:** `-ERR value is not an integer` if value isn't numeric
-
-**Example:**
-```
-SET stock 100
-+OK
-
-DECR stock
-99
-```
-
----
-
-## TTL Commands
-
-### SETEX
-
-Set a key with an expiration time.
-
-```
-SETEX key seconds value
-```
-
-**Arguments:**
-- `key` - The key name
-- `seconds` - TTL in seconds (must be positive)
-- `value` - The value to store
-
-**Returns:** `+OK` on success
-
-**Errors:** `-ERR invalid TTL` if seconds is not a positive integer, or is over 100 years
-
-**Example:**
-```
-SETEX session 3600 user123
-+OK
-```
-
----
-
-### EXPIRE
-
-Set a TTL on an existing key.
-
-```
-EXPIRE key seconds
-```
-
-**Arguments:**
-- `key` - The key to set TTL on
-- `seconds` - TTL in seconds (must be positive)
-
-**Returns:**
-- `1` if TTL was set
-- `0` if key doesn't exist
-
-**Errors:** `-ERR invalid TTL` if seconds is not a positive integer, or is over 100 years
-
-**Example:**
-```
-SET name Alice
-+OK
-
-EXPIRE name 60
-1
-
-EXPIRE missing 60
-0
-```
-
----
-
-### TTL
-
-Get the remaining time-to-live for a key.
-
-```
-TTL key
-```
-
-**Arguments:**
-- `key` - The key to check
-
-**Returns:**
-- Remaining seconds if TTL is set
-- `-1` if key exists but has no TTL
-- `-2` if key doesn't exist
-
-**Example:**
-```
-SETEX temp 60 value
-+OK
-
-TTL temp
-58
-
-SET permanent value
-+OK
-
-TTL permanent
--1
-
-TTL missing
--2
-```
-
----
-
-### PERSIST
-
-Remove the TTL from a key.
-
-```
-PERSIST key
-```
-
-**Arguments:**
-- `key` - The key to persist
-
-**Returns:**
-- `1` if TTL was removed
-- `0` if key doesn't exist or has no TTL
-
-**Example:**
-```
-SETEX temp 60 value
-+OK
-
-PERSIST temp
-1
-
-TTL temp
--1
-```
-
----
-
-## Batch Commands
 
 ### MSET
 
-Set multiple key-value pairs atomically.
+Store multiple values. Other clients see either all of them or none, and so does
+the server after a crash.
 
 ```
-MSET key1 value1 key2 value2 ...
+MSET key value [key value ...]
 ```
 
-**Arguments:**
-- Key-value pairs (must be even number of arguments)
+**Returns:** `OK`
 
-**Returns:** `+OK` on success
-
-**Errors:** `-ERR MSET requires key value pairs`
-
-**Example:**
 ```
-MSET a 1 b 2 c 3
-+OK
+> MSET a 1 b 2 c 3
+OK
 ```
 
 ---
 
 ### MGET
 
-Get multiple values.
+Retrieve multiple values, all from the same moment.
 
 ```
-MGET key1 key2 key3 ...
+MGET key [key ...]
 ```
 
-**Arguments:**
-- One or more keys to retrieve
+**Returns:** A list with one item for each key, in the same order. It is nil for
+keys that don't exist.
 
-**Returns:** Values separated by newlines, `(nil)` for missing keys
-
-**Example:**
 ```
-MSET a 1 b 2
-+OK
-
-MGET a b c
-1
-2
-(nil)
+> MGET a missing c
+1) "1"
+2) (nil)
+3) "3"
 ```
 
 ---
 
-### MDEL
+## Counter Commands
 
-Delete multiple keys.
+### INCR, DECR, INCRBY, DECRBY
+
+Add to or subtract from a number. A key that doesn't exist counts as `0`. An
+existing TTL is kept.
 
 ```
-MDEL key1 key2 key3 ...
+INCR key
+DECR key
+INCRBY key amount
+DECRBY key amount
 ```
 
-**Arguments:**
-- One or more keys to delete
+**Returns:** The new value
 
-**Returns:** Number of keys deleted
+**Errors:**
+- `ERR value is not an integer or out of range` if the value or the amount is not
+  a 64-bit integer
+- `ERR increment or decrement would overflow`
 
-**Example:**
 ```
-MSET a 1 b 2 c 3
-+OK
-
-MDEL a b d
-2
+> INCR counter
+(integer) 1
+> INCRBY counter 10
+(integer) 11
+> DECR counter
+(integer) 10
 ```
+
+---
+
+## Expiration Commands
+
+### SETEX, PSETEX
+
+Store a value that expires, like `SET` with `EX` or `PX`.
+
+```
+SETEX key seconds value
+PSETEX key milliseconds value
+```
+
+**Returns:** `OK`
+
+**Errors:** `ERR invalid expire time in 'setex' command` if the TTL isn't positive,
+or is over 100 years
+
+```
+> SETEX session 3600 user123
+OK
+```
+
+---
+
+### EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT
+
+Set when an existing key expires, as a TTL or a Unix time. If that isn't in the
+future, the key is deleted.
+
+```
+EXPIRE key seconds
+PEXPIRE key milliseconds
+EXPIREAT key time
+PEXPIREAT key time-in-milliseconds
+```
+
+**Returns:** `1` if the key exists, `0` if not
+
+**Errors:** `ERR invalid expire time in 'expire' command` if it is over 100 years
+away
+
+```
+> EXPIRE name 60
+(integer) 1
+> EXPIRE missing 60
+(integer) 0
+```
+
+---
+
+### TTL, PTTL
+
+Get the remaining time to live, in seconds or milliseconds.
+
+```
+TTL key
+PTTL key
+```
+
+**Returns:** The time, rounded to the nearest second or millisecond, or
+- `-1` if the key has no TTL
+- `-2` if the key doesn't exist
+
+```
+> TTL session
+(integer) 3598
+```
+
+---
+
+### PERSIST
+
+Remove the TTL of a key.
+
+```
+PERSIST key
+```
+
+**Returns:** `1` if the TTL was removed, `0` if the key doesn't exist or has no TTL
 
 ---
 
 ## Key Commands
 
+### DEL
+
+Delete keys, all at the same moment. `UNLINK`, `DELETE` and `MDEL` do the same.
+
+```
+DEL key [key ...]
+```
+
+**Returns:** The number of keys that were deleted
+
+```
+> DEL a b missing
+(integer) 2
+```
+
+---
+
+### DELEX
+
+Delete a key if it has a certain value, or doesn't have it.
+
+```
+DELEX key [IFEQ expected | IFNE expected]
+```
+
+**Returns:** `1` if the key was deleted, `0` if not
+
+---
+
+### EXISTS
+
+Check whether keys exist.
+
+```
+EXISTS key [key ...]
+```
+
+**Returns:** The number of keys that exist. A key given twice counts twice.
+
+---
+
+### TYPE
+
+Get the type of a key.
+
+```
+TYPE key
+```
+
+**Returns:** `string`, the only type in kvlite, or `none` if the key doesn't exist
+
+---
+
 ### KEYS
 
-List keys matching a pattern.
+List all keys that match a pattern. This looks at every key while writes wait, so
+prefer [`SCAN`](#scan) if there are many.
 
 ```
 KEYS pattern
 ```
 
-**Arguments:**
-- `pattern` - Glob pattern (`*` matches any, `?` matches one char)
+In a pattern, `*` matches anything and `?` matches one character.
 
-**Returns:**
-- Keys separated by newlines
-- `(empty list)` if no matches
+**Returns:** A list of keys, in no particular order
 
-**Example:**
 ```
-MSET user:1 a user:2 b config:app c
-+OK
-
-KEYS *
-user:1
-user:2
-config:app
-
-KEYS user:*
-user:1
-user:2
-
-KEYS config:*
-config:app
+> KEYS user:*
+1) "user:2"
+2) "user:1"
 ```
 
 ---
 
 ### SCAN
 
-Iterate keys with cursor-based pagination.
+List keys in small steps, without holding up other clients for long.
 
 ```
 SCAN cursor [MATCH pattern] [COUNT count]
 ```
 
-**Arguments:**
-- `cursor` - Start position (use 0 for first call)
-- `MATCH pattern` - Optional glob pattern filter
-- `COUNT count` - Optional hint for number of results
+Start with cursor `0`. Each reply contains the cursor for the next call, and the
+last one contains `0`. `COUNT` is roughly how many keys to look at in each step
+(default: 10).
 
-**Returns:**
-- First line: next cursor (0 means iteration complete)
-- Following lines: matching keys
+A step can return fewer keys than that, or none, if they don't match the pattern.
+Only a cursor of `0` means that you are done.
 
-**Example:**
+Every key that exists from the first call to the last is returned exactly once.
+Keys that are added or removed in between may be missing. Cursors aren't valid
+after the server restarts.
+
+**Returns:** The next cursor and a list of keys
+
 ```
-SCAN 0 MATCH user:* COUNT 10
-5
-user:1
-user:2
-
-SCAN 5 MATCH user:* COUNT 10
-0
-user:3
+> SCAN 0 MATCH user:* COUNT 100
+1) "212"
+2) 1) "user:2"
+> SCAN 212 MATCH user:* COUNT 100
+1) "0"
+2) 1) "user:1"
 ```
+
+`redis-cli -p 6380 --scan --pattern 'user:*'` does all steps for you.
 
 ---
 
-### CLEAR
+### DBSIZE
 
-Delete all keys.
+Count all keys.
 
 ```
-CLEAR
+DBSIZE
 ```
 
-**Returns:** `+OK` on success
-
-**Example:**
-```
-MSET a 1 b 2 c 3
-+OK
-
-CLEAR
-+OK
-
-KEYS *
-(empty list)
-```
+**Returns:** The number of keys
 
 ---
 
-## Server Commands
+### FLUSHALL
+
+Delete all keys. `FLUSHDB` and `CLEAR` do the same.
+
+```
+FLUSHALL
+```
+
+**Returns:** `OK`
+
+---
+
+## Connection Commands
+
+### AUTH
+
+Log in, if the server has a [password](SECURITY.md#password). Before that, only
+`AUTH`, `HELLO` and `QUIT` work.
+
+```
+AUTH [username] password
+```
+
+The only user name is `default`.
+
+**Returns:** `OK`
+
+**Errors:** `WRONGPASS invalid username-password pair or user is disabled.`
+
+---
 
 ### PING
 
-Health check.
+Check that the server responds.
 
 ```
-PING
+PING [message]
 ```
 
-**Returns:** `+PONG`
+**Returns:** `PONG`, or the message
 
 ---
 
-### INFO
-
-Get server information.
+### ECHO
 
 ```
-INFO
+ECHO message
 ```
 
-**Returns:** Server stats in format: `+OK keys=N connections=N wal_size=N`
-
-**Example:**
-```
-INFO
-+OK keys=5 connections=1 wal_size=2048
-```
+**Returns:** The message
 
 ---
 
-### STATS
+### HELLO
 
-Get detailed statistics.
+Get information about the server, and choose the version of the protocol. It can
+also log in and set the name of the connection.
 
 ```
-STATS
+HELLO [2 | 3 [AUTH username password] [SETNAME name]]
 ```
 
-**Returns:** Extended stats including WAL entries, TTL info, analytics
+**Returns:** Names and values, including `server`, `version` and `proto`
 
-**Example:**
-```
-STATS
-+OK keys=5 connections=1 wal_size=2048 wal_entries=15 needs_compaction=false ttl_expired=3 ttl_checks=100
-```
+**Errors:** `NOPROTO unsupported protocol version`, and those of [`AUTH`](#auth)
 
 ---
 
-### HEALTH
-
-Get health status as JSON.
+### CLIENT
 
 ```
-HEALTH
+CLIENT ID
+CLIENT GETNAME
+CLIENT SETNAME name
+CLIENT SETINFO attribute value
 ```
 
-**Returns:** JSON health object
-
-**Example:**
-```
-HEALTH
-{
-  "status": "healthy",
-  "keys": 5,
-  "connections": 1,
-  "wal_size": 2048,
-  "wal_healthy": true
-}
-```
+`SETINFO` is accepted because client libraries send it, but does nothing.
 
 ---
 
-### SYNC
+### SELECT
 
-Force WAL flush to disk.
-
-```
-SYNC
-```
-
-**Returns:** `+OK` on success
-
----
-
-### COMPACT
-
-Force WAL compaction (creates snapshot).
+Accepted for compatibility. The only database is `0`.
 
 ```
-COMPACT
-```
-
-**Returns:** `+OK` on success
-
----
-
-### CONFIG GET
-
-Get configuration value.
-
-```
-CONFIG GET parameter
-```
-
-**Arguments:**
-- `parameter` - One of: `host`, `port`, `max_connections`
-
-**Returns:** The configuration value
-
-**Example:**
-```
-CONFIG GET port
-6380
-
-CONFIG GET host
-localhost
+SELECT 0
 ```
 
 ---
 
 ### QUIT
 
-Close the connection.
+Close the connection after sending all replies.
 
 ```
 QUIT
 ```
 
-**Returns:** `+OK goodbye`
+**Returns:** `OK`
+
+---
+
+## Server Commands
+
+### INFO
+
+Get information about the server, in the format Redis uses.
+
+```
+INFO [section ...]
+```
+
+The sections are `server`, `clients`, `persistence`, `stats` and `keyspace`.
+`redis_version` is the version of Redis that clients should treat kvlite as;
+kvlite's own version is in `kvlite_version`.
+
+```
+> INFO server
+# Server
+redis_version:6.0.0
+redis_mode:standalone
+kvlite_version:0.7.0
+...
+```
+
+---
+
+### STATS
+
+Get statistics as names and numbers. `reads` and `writes` are only included if
+analytics is enabled.
+
+```
+> STATS
+ 1) "keys"
+ 2) (integer) 5
+ 3) "connections"
+ 4) (integer) 1
+ 5) "wal_size"
+ 6) (integer) 2048
+ 7) "wal_entries"
+ 8) (integer) 15
+...
+```
+
+---
+
+### HEALTH
+
+Get the health of the server as JSON. The status is `degraded` if the log has
+stopped accepting writes.
+
+```
+$ redis-cli -p 6380 --raw HEALTH
+{"status":"healthy","keys":5,"connections":1,"wal_size":2048,"wal_healthy":true}
+```
+
+---
+
+### FSYNC
+
+Flush the log to disk, so that everything written so far survives a power
+failure.
+
+```
+FSYNC
+```
+
+**Returns:** `OK`
+
+---
+
+### COMPACT
+
+Compact the log now, which creates a snapshot. Other clients can keep reading and
+writing while it runs. See [Storage](STORAGE.md#compaction).
+
+```
+COMPACT
+```
+
+**Returns:** `OK`
+
+---
+
+### CONFIG GET
+
+Get configuration values. Settings can't be changed while the server runs.
+
+```
+CONFIG GET parameter [parameter ...]
+```
+
+The parameters are `host`, `port` and `max_connections`. For Redis tools there
+are also `maxclients`, `appendonly` and `save`.
+
+**Returns:** Names and values. Unknown parameters are left out.
+
+```
+> CONFIG GET port
+1) "port"
+2) "6380"
+```
+
+---
+
+### COMMAND
+
+`COMMAND COUNT` returns the number of commands. `COMMAND` and `COMMAND DOCS` are
+accepted because `redis-cli` sends them, but the reply is empty.
 
 ---
 
 ## Analytics Commands
 
-*Requires `--enable-analytics` flag*
+These reply with `ERR analytics is not enabled` if the server was started with
+`--enable-analytics=false`.
 
 ### ANALYZE
 
@@ -675,107 +656,118 @@ Get access statistics for a key.
 ANALYZE key
 ```
 
-**Arguments:**
-- `key` - The key to analyze
+**Returns:** Names and values, or nil if the key hasn't been used
 
-**Returns:** Stats including reads, writes, timestamps
-
-**Example:**
 ```
-ANALYZE popular_key
-+OK reads=150 writes=10 last_access=2024-01-15T10:30:00Z created=2024-01-01T00:00:00Z
+> ANALYZE popular_key
+1) "reads"
+2) (integer) 150
+3) "writes"
+4) (integer) 10
+5) "last_access"
+6) "2026-12-29T10:30:00Z"
+7) "created"
+8) "2026-12-01T00:00:00Z"
 ```
 
 ---
 
 ### HOTKEYS
 
-Get the most accessed keys.
+Get the most used keys.
 
 ```
 HOTKEYS [count]
 ```
 
-**Arguments:**
-- `count` - Number of keys to return (default: 10)
+**Returns:** A list of up to `count` items (default: 10), each with the key, its
+reads and its writes
 
-**Returns:** Hot keys with access counts
-
-**Example:**
 ```
-HOTKEYS 5
-popular_key (reads=150 writes=10)
-another_key (reads=100 writes=5)
-third_key (reads=50 writes=2)
+> HOTKEYS 2
+1) 1) "popular_key"
+   2) (integer) 150
+   3) (integer) 10
+2) 1) "another_key"
+   2) (integer) 100
+   3) (integer) 5
 ```
 
 ---
 
 ### SUGGEST-TTL
 
-Get a suggested TTL based on access patterns.
+Get a TTL that fits how a key is used.
 
 ```
 SUGGEST-TTL key
 ```
 
-**Arguments:**
-- `key` - The key to analyze
-
-**Returns:** Suggested TTL in seconds
-
-**Example:**
-```
-SUGGEST-TTL cache_key
-3600
-```
+**Returns:** The TTL in seconds, or nil if there is no suggestion
 
 ---
 
 ### ANOMALIES
 
-Detect keys with unusual access patterns.
+Find keys that are used in an unusual way.
 
 ```
 ANOMALIES
 ```
 
-**Returns:**
-- Keys with anomalous access
-- `(no anomalies detected)` if none found
-
-**Example:**
-```
-ANOMALIES
-suspicious_key
-another_outlier
-```
+**Returns:** A list of keys
 
 ---
 
-## Error Responses
+## Errors
 
-| Error | Description |
-|-------|-------------|
-| `-ERR key not found` | Key doesn't exist |
-| `-ERR empty command` | No command provided |
-| `-ERR unknown command 'X'` | Unrecognized command |
-| `-ERR SET requires key and value` | Missing arguments |
-| `-ERR invalid TTL` | TTL is not a positive integer |
-| `-ERR value is not an integer` | INCR/DECR on non-numeric value |
-| `-ERR connection limit reached` | Max connections exceeded |
-| `-ERR analytics not enabled` | Analytics commands require flag |
+| Error | Meaning |
+|-------|---------|
+| `ERR unknown command 'X'` | There is no such command |
+| `ERR wrong number of arguments for 'x' command` | Too few or too many arguments |
+| `ERR syntax error` | Unknown or incomplete options |
+| `ERR value is not an integer or out of range` | A number was expected |
+| `ERR invalid expire time in 'x' command` | The time isn't positive, or is over 100 years away |
+| `NOAUTH Authentication required.` | The server has a password. Use [`AUTH`](#auth) first. |
+| `WRONGPASS ...` | The user name or password is wrong |
+| `ERR max number of clients reached` | The connection limit was reached. The connection is closed. |
+| `ERR Protocol error: ...` | The server received something that isn't RESP. The connection is closed. |
 
 ---
 
-## Response Codes
+## Protocol
 
-| Prefix | Meaning |
-|--------|---------|
-| `+OK` | Success |
-| `+PONG` | Ping response |
-| `-ERR` | Error |
-| `1` | True/success (for EXISTS, EXPIRE, etc.) |
-| `0` | False/not found |
-| `-1` | No TTL set |
-| `-2` | Key doesn't exist (for TTL) |
+kvlite implements versions 2 and 3 of [RESP](https://redis.io/docs/latest/develop/reference/protocol-spec/).
+Connections start with version 2, and clients can switch with
+[`HELLO`](#hello). In version 3, missing values are sent as nulls, and names and
+values as maps.
+
+- **Pipelining:** You can send many commands without waiting for replies, which is
+  much faster than one at a time.
+- **Limits:** A command can be up to 64 MB in total, with up to 1,048,576
+  arguments. Until the client has logged in, it is 16 KB and 10 arguments.
+- **Not supported:** transactions (`MULTI`), pub/sub, scripts, and data types
+  other than strings.
+
+### Without a Redis client
+
+The server also accepts commands as lines of text, up to 16 KB long. Put
+arguments that contain spaces in quotes. Inside double quotes you can use
+escapes: `\n`, `\r`, `\t`, `\"`, `\\` and `\xff`.
+
+```
+$ nc localhost 6380
+SET greeting "Hello World"
++OK
+GET greeting
+$11
+Hello World
+```
+
+Replies start with `+` for a status, `-` for an error, `:` for a number, `$` for
+the length of a value on the next line (`$-1` if missing), and `*` for the length
+of a list.
+
+Don't build such lines from user input in a program: a line break in a value would
+start a new command. Client libraries send the length of every argument, so they
+don't have this problem.

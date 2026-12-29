@@ -1,4 +1,4 @@
-import { getKVLiteClient, KVLitePool } from '../kvlite-client';
+import { getKVLiteClient } from '../kvlite-client';
 import { config } from '../config';
 import {
   UrlMapping,
@@ -10,76 +10,60 @@ import { generateShortCode, isValidShortCode, isValidUrl } from '../utils/shortc
 
 /**
  * URL shortening service
- * Demonstrates kvlite patterns: SETEX, GET, DELETE, EXISTS, INCR, TTL
+ * Demonstrates kvlite patterns: SET with NX and EX, SETEX, GET, DEL, INCR, TTL
  */
 export class UrlService {
-  private client: KVLitePool | null = null;
-
-  private async getClient(): Promise<KVLitePool> {
-    if (!this.client) {
-      this.client = await getKVLiteClient();
-    }
-    return this.client;
-  }
 
   /**
    * Create a shortened URL
    */
   async createShortUrl(request: CreateUrlRequest): Promise<CreateUrlResponse> {
-    const client = await this.getClient();
+    const client = await getKVLiteClient();
 
     // Validate URL
     if (!isValidUrl(request.url)) {
       throw new Error('Invalid URL. Must be http or https.');
     }
 
-    // Generate or validate short code
-    let shortCode: string;
-    if (request.customCode) {
-      if (!isValidShortCode(request.customCode)) {
-        throw new Error('Invalid custom code. Must be 3-20 alphanumeric characters.');
-      }
-      // Check if custom code already exists
-      const existing = await client.get(`url:${request.customCode}`);
-      if (existing) {
-        throw new Error('Custom code already in use');
-      }
-      shortCode = request.customCode;
-    } else {
-      // Generate unique code with collision check
-      do {
-        shortCode = generateShortCode();
-      } while (await client.exists(`url:${shortCode}`));
-    }
-
-    // Prepare URL mapping
-    const mapping: UrlMapping = {
-      shortCode,
-      longUrl: request.url,
-      createdAt: new Date().toISOString(),
-    };
-
     // Calculate TTL
     const ttl = request.expiresIn
       ? Math.min(request.expiresIn, config.shortener.maxTtl)
       : config.shortener.defaultTtl;
+    const now = Date.now();
 
-    if (ttl > 0) {
-      mapping.expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+    // Stores the URL mapping, unless the code is already in use. NX makes this
+    // one step, so two requests can't get the same code.
+    const claim = async (code: string): Promise<boolean> => {
+      const mapping: UrlMapping = {
+        shortCode: code,
+        longUrl: request.url,
+        createdAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + ttl * 1000).toISOString(),
+      };
+      const reply = await client.set(`url:${code}`, JSON.stringify(mapping), {
+        condition: 'NX',
+        expiration: { type: 'EX', value: ttl },
+      });
+      return reply === 'OK';
+    };
+
+    let shortCode: string;
+    if (request.customCode) {
+      shortCode = request.customCode;
+      if (!isValidShortCode(shortCode)) {
+        throw new Error('Invalid custom code. Must be 3-20 alphanumeric characters.');
+      }
+      if (!(await claim(shortCode))) {
+        throw new Error('Custom code already in use');
+      }
+    } else {
+      do {
+        shortCode = generateShortCode();
+      } while (!(await claim(shortCode)));
     }
 
-    // Store URL mapping with TTL using SETEX
-    const urlKey = `url:${shortCode}`;
-    const success = await client.setex(urlKey, ttl, JSON.stringify(mapping));
-
-    if (!success) {
-      throw new Error('Failed to store URL mapping');
-    }
-
-    // Initialize click counter with same TTL
-    await client.set(`clicks:${shortCode}`, '0');
-    await client.expire(`clicks:${shortCode}`, ttl);
-
+    // The click counter expires together with the mapping
+    await client.setEx(`clicks:${shortCode}`, ttl, '0');
     return {
       shortCode,
       shortUrl: `${config.baseUrl}/${shortCode}`,
@@ -93,7 +77,7 @@ export class UrlService {
    * Increments click counter atomically
    */
   async getLongUrl(shortCode: string): Promise<string | null> {
-    const client = await this.getClient();
+    const client = await getKVLiteClient();
 
     const urlKey = `url:${shortCode}`;
     const data = await client.get(urlKey);
@@ -118,7 +102,7 @@ export class UrlService {
    * Get statistics for a short URL
    */
   async getStats(shortCode: string): Promise<UrlStats | null> {
-    const client = await this.getClient();
+    const client = await getKVLiteClient();
 
     const urlKey = `url:${shortCode}`;
     const data = await client.get(urlKey);
@@ -153,22 +137,10 @@ export class UrlService {
    * Delete a short URL
    */
   async deleteUrl(shortCode: string): Promise<boolean> {
-    const client = await this.getClient();
+    const client = await getKVLiteClient();
 
-    const urlKey = `url:${shortCode}`;
-    const clicksKey = `clicks:${shortCode}`;
-
-    // Check if URL exists
-    const exists = await client.exists(urlKey);
-    if (!exists) {
-      return false;
-    }
-
-    // Delete both keys
-    await client.delete(urlKey);
-    await client.delete(clicksKey);
-
-    return true;
+    await client.del(`clicks:${shortCode}`);
+    return (await client.del(`url:${shortCode}`)) === 1;
   }
 }
 

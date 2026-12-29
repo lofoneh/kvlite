@@ -2,20 +2,54 @@
 package store
 
 import (
+	"hash/maphash"
+	"iter"
 	"sync"
 	"time"
 )
 
-// Store implements a thread-safe in-memory key-value store with TTL support
+// numBuckets must be a power of two
+const numBuckets = 1024
+
+// Store implements a thread-safe in-memory key-value store with TTL support.
+//
+// Keys are spread over a fixed number of buckets by their hash. A key always
+// stays in the same bucket, which is what lets Scan continue where it left off
+// although the store changes between calls.
 type Store struct {
-	mu   sync.RWMutex
-	data map[string]*Entry
+	mu      sync.RWMutex
+	seed    maphash.Seed
+	buckets [numBuckets]map[string]*Entry // nil until first used
 }
 
 // New creates a new Store instance
 func New() *Store {
-	return &Store{
-		data: make(map[string]*Entry),
+	return &Store{seed: maphash.MakeSeed()}
+}
+
+func (s *Store) bucket(key string) *map[string]*Entry {
+	return &s.buckets[maphash.String(s.seed, key)%numBuckets]
+}
+
+// put adds or replaces an entry. The caller must hold the write lock.
+func (s *Store) put(key string, entry *Entry) {
+	b := s.bucket(key)
+	if *b == nil {
+		*b = make(map[string]*Entry)
+	}
+	(*b)[key] = entry
+}
+
+// live iterates over all non-expired entries. The caller must hold the lock.
+func (s *Store) live() iter.Seq2[string, *Entry] {
+	return func(yield func(string, *Entry) bool) {
+		for _, bucket := range s.buckets {
+			for key, entry := range bucket {
+				if !entry.IsExpired() && !yield(key, entry) {
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -23,7 +57,7 @@ func New() *Store {
 func (s *Store) Set(key, value string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data[key] = NewEntry(value)
+	s.put(key, NewEntry(value))
 }
 
 // SetWithExpiry stores a key-value pair that expires at expiresAt
@@ -31,7 +65,41 @@ func (s *Store) Set(key, value string) {
 func (s *Store) SetWithExpiry(key, value string, expiresAt int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data[key] = &Entry{Value: value, ExpiresAt: expiresAt}
+	s.put(key, &Entry{Value: value, ExpiresAt: expiresAt})
+}
+
+// SetMany stores several entries. Others see either all of them or none.
+func (s *Store) SetMany(entries []KeyEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range entries {
+		s.put(e.Key, e.Entry)
+	}
+}
+
+// GetMany returns the entries of several keys at the same moment. They are nil
+// for keys that do not exist.
+func (s *Store) GetMany(keys []string) []*Entry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entries := make([]*Entry, len(keys))
+	for i, key := range keys {
+		if entry, ok := (*s.bucket(key))[key]; ok && !entry.IsExpired() {
+			entries[i] = entry
+		}
+	}
+	return entries
+}
+
+// SetExpiry changes when a key expires (Unix nanoseconds, 0 means never), even
+// if it has expired already. It does nothing if the key isn't there.
+func (s *Store) SetExpiry(key string, expiresAt int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := *s.bucket(key)
+	if entry, ok := b[key]; ok {
+		b[key] = &Entry{Value: entry.Value, ExpiresAt: expiresAt}
+	}
 }
 
 // Get retrieves a value by key (with lazy expiration)
@@ -40,14 +108,15 @@ func (s *Store) Get(key string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, ok := s.data[key]
+	b := *s.bucket(key)
+	entry, ok := b[key]
 	if !ok {
 		return "", false
 	}
 
 	// Lazy expiration: delete if expired
 	if entry.IsExpired() {
-		delete(s.data, key)
+		delete(b, key)
 		return "", false
 	}
 
@@ -59,7 +128,7 @@ func (s *Store) GetEntry(key string) (*Entry, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	entry, ok := s.data[key]
+	entry, ok := (*s.bucket(key))[key]
 	if !ok {
 		return nil, false
 	}
@@ -76,9 +145,19 @@ func (s *Store) GetEntry(key string) (*Entry, bool) {
 func (s *Store) Delete(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, existed := s.data[key]
-	delete(s.data, key)
+	b := *s.bucket(key)
+	_, existed := b[key]
+	delete(b, key)
 	return existed
+}
+
+// DeleteMany removes several keys. Others see either all of them or none.
+func (s *Store) DeleteMany(keys []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, key := range keys {
+		delete(*s.bucket(key), key)
+	}
 }
 
 // TTL returns the remaining time to live for a key
@@ -87,7 +166,7 @@ func (s *Store) TTL(key string) time.Duration {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	entry, ok := s.data[key]
+	entry, ok := (*s.bucket(key))[key]
 	if !ok || entry.IsExpired() {
 		return 0
 	}
@@ -101,10 +180,8 @@ func (s *Store) Len() int {
 	defer s.mu.RUnlock()
 
 	count := 0
-	for _, entry := range s.data {
-		if !entry.IsExpired() {
-			count++
-		}
+	for range s.live() {
+		count++
 	}
 	return count
 }
@@ -113,7 +190,7 @@ func (s *Store) Len() int {
 func (s *Store) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data = make(map[string]*Entry)
+	clear(s.buckets[:])
 }
 
 // Range iterates over all non-expired key-value pairs
@@ -122,29 +199,35 @@ func (s *Store) Range(f func(key, value string) bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	for key, entry := range s.data {
-		if entry.IsExpired() {
-			continue
-		}
+	for key, entry := range s.live() {
 		if !f(key, entry.Value) {
 			break
 		}
 	}
 }
 
-// RangeWithTTL iterates over all non-expired entries with TTL info
-func (s *Store) RangeWithTTL(f func(key string, entry *Entry) bool) {
+// KeyEntry is a key with its entry
+type KeyEntry struct {
+	Key   string
+	Entry *Entry
+}
+
+// Entries returns all non-expired keys and entries at this moment. Only
+// pointers are copied, so it's quick, and since entries are never modified the
+// result stays valid without holding any lock.
+func (s *Store) Entries() []KeyEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	for key, entry := range s.data {
-		if entry.IsExpired() {
-			continue
-		}
-		if !f(key, entry) {
-			break
-		}
+	size := 0
+	for _, bucket := range s.buckets {
+		size += len(bucket)
 	}
+	entries := make([]KeyEntry, 0, size)
+	for key, entry := range s.live() {
+		entries = append(entries, KeyEntry{key, entry})
+	}
+	return entries
 }
 
 // DeleteExpired removes all expired keys
@@ -154,10 +237,12 @@ func (s *Store) DeleteExpired() int {
 	defer s.mu.Unlock()
 
 	deleted := 0
-	for key, entry := range s.data {
-		if entry.IsExpired() {
-			delete(s.data, key)
-			deleted++
+	for _, bucket := range s.buckets {
+		for key, entry := range bucket {
+			if entry.IsExpired() {
+				delete(bucket, key)
+				deleted++
+			}
 		}
 	}
 	return deleted
@@ -170,10 +255,7 @@ func (s *Store) Keys(pattern string) []string {
 	defer s.mu.RUnlock()
 
 	var keys []string
-	for key, entry := range s.data {
-		if entry.IsExpired() {
-			continue
-		}
+	for key := range s.live() {
 		if matchPattern(pattern, key) {
 			keys = append(keys, key)
 		}
@@ -230,47 +312,31 @@ func globMatch(pattern, str string) bool {
 	return p == len(pattern)
 }
 
-// Scan returns keys matching pattern with pagination
-// cursor: start position (0 to start)
-// count: max keys to return (0 = default 10)
-// Returns: next cursor, keys, hasMore
-func (s *Store) Scan(cursor int, pattern string, count int) (int, []string, bool) {
+// Scan returns some of the keys matching pattern, and the cursor for the next
+// call. Start with cursor 0, and continue until the returned cursor is 0.
+//
+// Every key that exists from the first call to the last is returned exactly
+// once, even if others are added or removed in between. Each call looks at
+// count keys, or a few more, because it always finishes a bucket. It can
+// return fewer, even none, if they don't match the pattern.
+func (s *Store) Scan(cursor int, pattern string, count int) (int, []string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if count <= 0 {
-		count = 10 // Default page size
+	var keys []string
+	if cursor < 0 {
+		return 0, keys
 	}
-
-	// Collect all matching keys
-	var allKeys []string
-	for key, entry := range s.data {
-		if entry.IsExpired() {
-			continue
+	for seen := 0; cursor < numBuckets; cursor++ {
+		if seen >= max(count, 1) {
+			return cursor, keys
 		}
-		if matchPattern(pattern, key) {
-			allKeys = append(allKeys, key)
+		for key, entry := range s.buckets[cursor] {
+			seen++
+			if !entry.IsExpired() && matchPattern(pattern, key) {
+				keys = append(keys, key)
+			}
 		}
 	}
-
-	// Paginate
-	start := cursor
-	if start < 0 || start >= len(allKeys) {
-		return 0, []string{}, false
-	}
-
-	// Compare against what's left rather than start+count, which can overflow
-	if remaining := len(allKeys) - start; count > remaining {
-		count = remaining
-	}
-	end := start + count
-	hasMore := end < len(allKeys)
-
-	keys := allKeys[start:end]
-	nextCursor := 0
-	if hasMore {
-		nextCursor = end
-	}
-
-	return nextCursor, keys, hasMore
+	return 0, keys
 }

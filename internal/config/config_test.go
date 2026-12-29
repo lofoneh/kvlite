@@ -230,3 +230,34 @@ func TestValidate_ZeroMaxConnections(t *testing.T) {
 		t.Errorf("Expected no error for MaxConnections 0 (unlimited), got: %v", err)
 	}
 }
+
+func TestLoadFromEnv_Security(t *testing.T) {
+	t.Setenv("KVLITE_PASSWORD", "pass word")
+	t.Setenv("KVLITE_TLS_CERT", "cert.pem")
+	t.Setenv("KVLITE_TLS_KEY", "key.pem")
+	cfg := LoadFromEnv()
+	if cfg.Password != "pass word" || cfg.TLSCert != "cert.pem" || cfg.TLSKey != "key.pem" {
+		t.Errorf("got %+v", cfg)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate: %v", err)
+	}
+}
+
+func TestValidate_InvalidSecurity(t *testing.T) {
+	for name, cfg := range map[string]*Config{
+		"certificate without key": {TLSCert: "cert.pem"},
+		"key without certificate": {TLSKey: "key.pem"},
+		"negative idle timeout":   {IdleTimeout: -1},
+	} {
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+func TestAddress_IPv6(t *testing.T) {
+	if got := (&Config{Host: "::1", Port: 6380}).Address(); got != "[::1]:6380" {
+		t.Errorf("got %s, want [::1]:6380", got)
+	}
+}

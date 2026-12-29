@@ -5,24 +5,40 @@ Write-Host "Week 4: TTL & Advanced Operations Tests"
 Write-Host "================================" -ForegroundColor Cyan
 Write-Host ""
 
+# Read one reply: a status or value, a number, $null, or a list of these
+function Read-Reply {
+    param($reader)
+    $line = $reader.ReadLine()
+    $rest = $line.Substring(1)
+    switch ($line[0]) {
+        '$' {
+            if ($rest -eq "-1") { return $null }
+            $buffer = New-Object char[] ([int]$rest)
+            [void]$reader.ReadBlock($buffer, 0, $buffer.Length)
+            [void]$reader.ReadLine()
+            return -join $buffer
+        }
+        '*' { return @(for ($i = 0; $i -lt [int]$rest; $i++) { Read-Reply $reader }) }
+        '-' { return "(error) $rest" }
+        default { return $rest }
+    }
+}
+
 # Function to send command
 function Send-Command {
     param($cmd)
     try {
-        $tcp = New-Object System.Net.Sockets.TcpClient('localhost', 6380)
+        $tcp = New-Object System.Net.Sockets.TcpClient('127.0.0.1', 6380)
         $stream = $tcp.GetStream()
         $writer = New-Object System.IO.StreamWriter($stream)
         $reader = New-Object System.IO.StreamReader($stream)
-        
-        # Read welcome
-        [void]$reader.ReadLine()
         
         # Send command
         $writer.WriteLine($cmd)
         $writer.Flush()
         
         # Read response
-        $response = $reader.ReadLine()
+        $response = Read-Reply $reader
         $tcp.Close()
         
         return $response
@@ -52,7 +68,7 @@ Start-Sleep -Seconds 4
 $response = Send-Command "GET session"
 Write-Host "GET session (after TTL) -> $response"
 
-if ($response -like "*not found*") {
+if ($null -eq $response) {
     Write-Host "✓ TTL expiration works!" -ForegroundColor Green
 } else {
     Write-Host "X TTL expiration failed!" -ForegroundColor Red
@@ -172,7 +188,7 @@ Start-Sleep -Seconds 3
 $response = Send-Command "GET lazy"
 Write-Host "GET lazy (triggers lazy expiration) -> $response"
 
-if ($response -like "*not found*") {
+if ($null -eq $response) {
     Write-Host "✓ Lazy expiration works!" -ForegroundColor Green
 } else {
     Write-Host "X Lazy expiration failed!" -ForegroundColor Red

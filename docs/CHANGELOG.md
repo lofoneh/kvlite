@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.7.0] - 2026-12-29
+
+### Added
+- **Redis protocol.** `redis-cli` and Redis client libraries now work with kvlite,
+  including pipelining, and keys and values can contain any bytes
+- `INCRBY`, `DECRBY`, `DBSIZE`, `TYPE`, `ECHO`, `FLUSHDB`, `FLUSHALL`, `UNLINK`,
+  and the commands client libraries send when they connect
+- `DEL` and `EXISTS` accept multiple keys, and `PING` a message
+- `SET` options: `NX`, `XX`, `IFEQ` and `IFNE` to store a value on a condition,
+  `EX`, `PX`, `EXAT`, `PXAT` and `KEEPTTL` for the expiration, and `GET`
+- `SETNX`, `GETDEL`, `DELEX` (delete on a condition), `PSETEX`, `PEXPIRE`,
+  `EXPIREAT`, `PEXPIREAT` and `PTTL`
+- **Password**, with `--password-file` or `KVLITE_PASSWORD`, and `AUTH`
+- **TLS**, with `--tls-cert` and `--tls-key`
+- `--idle-timeout` closes connections that aren't used
+- A warning at startup if other machines can connect without a password
+- Go client: `Client.Do` runs any command, and `ErrNotFound`
+- Go client: `NewClientWithOptions`, and the options `Password`, `TLS` and `Timeout`
+- [SECURITY.md](SECURITY.md)
+
+### Changed
+- **The old line protocol is gone**, so clients written for it stop working. The
+  server sends no greeting, and all replies have the format Redis uses. For
+  example, `GET` of a missing key returns nil instead of an error. Lines of text
+  are still accepted as commands, but values with spaces need quotes.
+- **The Go client must be upgraded together with the server.** `Do` returns
+  replies as Go values and error replies as errors, `MGet` returns a map of the
+  keys that exist, and `ErrInvalidArgument` is gone because every argument is now
+  valid.
+- `INFO` uses the format of Redis, and `STATS`, `ANALYZE` and `HOTKEYS` return
+  lists instead of text
+- `CONFIG GET` returns names and values, and leaves out unknown parameters
+- `SYNC` is now `FSYNC`, because `redis-cli` uses `SYNC` for replication
+- `TTL` rounds to the nearest second instead of down
+- Commands are limited to 64 MB instead of 4 MB
+- **New storage format.** Data from 0.5 and 0.6 is imported on the first start,
+  and the old files are kept as a backup. Older versions can't read the new
+  files. See [STORAGE.md](STORAGE.md).
+- Compaction writes the snapshot in the background. Writes used to be blocked
+  until it was finished.
+- `MSET` and `DEL` change all keys at the same moment, and after a crash either all
+  of the changes are there or none
+- `EXPIRE` with a TTL that isn't positive deletes the key instead of failing
+- Data files can only be read by the user running the server. Run `chmod 700` on a
+  data directory from an older version.
+- docker-compose publishes the port only to the same machine
+- `EXPIRE` and `PERSIST` log only the new expiration, not the whole value
+- A clean shutdown flushes the log to disk
+- Only one server can use a data directory at a time
+- `HEALTH` reports `degraded` if the log has stopped accepting writes
+- Building kvlite requires Go 1.27 or later
+
+### Fixed
+- `SCAN` skipping keys and returning others twice
+- Go client: idle connections that the server had closed being used again, and
+  `IdleTimeout` having no effect
+- Lock example letting two processes take the same lock
+- `INCR` and `DECR` wrapping around at the largest and smallest number
+- Keys and values that aren't valid UTF-8 being corrupted by compaction
+
+---
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
@@ -218,9 +280,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [x] Analytics and smart scheduling
 - [x] Comprehensive tests and documentation
 
+- [x] Redis protocol
+- [x] Authentication and TLS
+
 ### Future
-- [ ] Authentication (AUTH command)
-- [ ] TLS/SSL support
 - [ ] Pub/Sub messaging
 - [ ] Lua scripting (EVAL)
 - [ ] Cluster mode / replication

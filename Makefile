@@ -6,7 +6,7 @@
 BINARY_NAME=kvlite.exe
 BINARY_DIR=bin
 CLIENT_NAME=test_client
-VERSION=0.6.0
+VERSION=0.7.0
 
 # Go parameters
 GOCMD=go
@@ -100,7 +100,7 @@ vet:
 ## lint: Run golangci-lint (requires golangci-lint to be installed)
 lint:
 	@echo "Running linter..."
-	@which golangci-lint > /dev/null || (echo "golangci-lint not installed. Install with: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest" && exit 1)
+	@which golangci-lint > /dev/null || (echo "golangci-lint not installed. Install with: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest" && exit 1)
 	@golangci-lint run ./...
 	@echo "✓ Lint complete"
 

@@ -4,118 +4,71 @@
 package main
 
 import (
-	"bufio"
 	"crypto/rand"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
-	"net"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/lofoneh/kvlite/pkg/client"
 )
 
 // DistributedLock provides distributed locking functionality
 type DistributedLock struct {
-	conn     net.Conn
-	reader   *bufio.Reader
-	writer   *bufio.Writer
-	lockName string
-	lockID   string
-	ttl      int // Lock TTL in seconds
+	client *client.Client
+	key    string
+	lockID string
+	ttl    int // Lock TTL in seconds
 }
 
 // LockManager manages distributed locks
 type LockManager struct {
-	addr string
+	client *client.Client
 }
 
 // NewLockManager creates a new lock manager
-func NewLockManager(addr string) *LockManager {
-	return &LockManager{addr: addr}
-}
-
-// generateLockID creates a unique lock identifier
-func generateLockID() string {
-	bytes := make([]byte, 16)
-	rand.Read(bytes)
-	return hex.EncodeToString(bytes)
-}
-
-// NewLock creates a new distributed lock
-func (lm *LockManager) NewLock(name string, ttlSeconds int) (*DistributedLock, error) {
-	conn, err := net.Dial("tcp", lm.addr)
+func NewLockManager(addr string) (*LockManager, error) {
+	c, err := client.NewClient(addr)
 	if err != nil {
 		return nil, err
 	}
-
-	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
-
-	// Read welcome message
-	reader.ReadString('\n')
-
-	return &DistributedLock{
-		conn:     conn,
-		reader:   reader,
-		writer:   writer,
-		lockName: name,
-		lockID:   generateLockID(),
-		ttl:      ttlSeconds,
-	}, nil
+	return &LockManager{client: c}, nil
 }
 
-// sendCommand sends a command and returns the response
-func (dl *DistributedLock) sendCommand(cmd string) (string, error) {
-	fmt.Fprintf(dl.writer, "%s\n", cmd)
-	dl.writer.Flush()
+// Close closes the connection to the server
+func (lm *LockManager) Close() {
+	lm.client.Close()
+}
 
-	response, err := dl.reader.ReadString('\n')
-	if err != nil {
-		return "", err
+// NewLock creates a new distributed lock with a unique ID
+func (lm *LockManager) NewLock(name string, ttlSeconds int) *DistributedLock {
+	return &DistributedLock{
+		client: lm.client,
+		key:    "lock:" + name,
+		lockID: rand.Text(),
+		ttl:    ttlSeconds,
 	}
-
-	return strings.TrimSpace(response), nil
 }
 
 // Acquire attempts to acquire the lock
 // Returns true if lock was acquired, false if held by another process
 func (dl *DistributedLock) Acquire() (bool, error) {
-	key := fmt.Sprintf("lock:%s", dl.lockName)
-
-	// Check if lock exists
-	response, err := dl.sendCommand(fmt.Sprintf("GET %s", key))
+	// NX only stores the value if there is none, so only one process can succeed
+	reply, err := dl.client.Do("SET", dl.key, dl.lockID, "NX", "EX", strconv.Itoa(dl.ttl))
 	if err != nil {
 		return false, err
 	}
-
-	if !strings.HasPrefix(response, "-ERR") {
-		// Lock exists - check if it's ours (for re-entrant locking)
-		if response == dl.lockID {
-			// Refresh TTL
-			dl.sendCommand(fmt.Sprintf("EXPIRE %s %d", key, dl.ttl))
-			return true, nil
-		}
-		// Lock held by someone else
-		return false, nil
-	}
-
-	// Try to acquire the lock using SETEX
-	response, err = dl.sendCommand(fmt.Sprintf("SETEX %s %d %s", key, dl.ttl, dl.lockID))
-	if err != nil {
-		return false, err
-	}
-
-	if response == "+OK" {
+	if reply == "OK" {
 		return true, nil
 	}
-
-	return false, nil
+	return dl.Extend() // it may be ours already
 }
 
 // AcquireWithRetry attempts to acquire the lock with retries
 func (dl *DistributedLock) AcquireWithRetry(maxAttempts int, retryDelay time.Duration) (bool, error) {
-	for i := 0; i < maxAttempts; i++ {
+	for i := range maxAttempts {
 		acquired, err := dl.Acquire()
 		if err != nil {
 			return false, err
@@ -132,70 +85,25 @@ func (dl *DistributedLock) AcquireWithRetry(maxAttempts int, retryDelay time.Dur
 
 // Release releases the lock (only if we own it)
 func (dl *DistributedLock) Release() (bool, error) {
-	key := fmt.Sprintf("lock:%s", dl.lockName)
-
-	// Check if we own the lock
-	response, err := dl.sendCommand(fmt.Sprintf("GET %s", key))
-	if err != nil {
-		return false, err
-	}
-
-	if response != dl.lockID {
-		// We don't own this lock
-		return false, nil
-	}
-
-	// Delete the lock
-	response, err = dl.sendCommand(fmt.Sprintf("DELETE %s", key))
-	if err != nil {
-		return false, err
-	}
-
-	return response == "+OK", nil
+	// The lock may have expired and been taken by another process. IFEQ makes the
+	// check and the change one step, so that we never touch their lock.
+	reply, err := dl.client.Do("DELEX", dl.key, "IFEQ", dl.lockID)
+	return reply == int64(1), err
 }
 
-// Extend extends the lock TTL
+// Extend extends the lock TTL (only if we own it)
 func (dl *DistributedLock) Extend() (bool, error) {
-	key := fmt.Sprintf("lock:%s", dl.lockName)
-
-	// Check if we own the lock
-	response, err := dl.sendCommand(fmt.Sprintf("GET %s", key))
-	if err != nil {
-		return false, err
-	}
-
-	if response != dl.lockID {
-		return false, nil
-	}
-
-	// Extend TTL
-	response, err = dl.sendCommand(fmt.Sprintf("EXPIRE %s %d", key, dl.ttl))
-	if err != nil {
-		return false, err
-	}
-
-	return response == "1", nil
+	reply, err := dl.client.Do("SET", dl.key, dl.lockID, "IFEQ", dl.lockID, "EX", strconv.Itoa(dl.ttl))
+	return reply == "OK", err
 }
 
 // IsHeld checks if the lock is currently held (by anyone)
 func (dl *DistributedLock) IsHeld() (bool, string, error) {
-	key := fmt.Sprintf("lock:%s", dl.lockName)
-
-	response, err := dl.sendCommand(fmt.Sprintf("GET %s", key))
-	if err != nil {
-		return false, "", err
-	}
-
-	if strings.HasPrefix(response, "-ERR") {
+	holder, err := dl.client.Get(dl.key)
+	if errors.Is(err, client.ErrNotFound) {
 		return false, "", nil
 	}
-
-	return true, response, nil
-}
-
-// Close closes the lock connection
-func (dl *DistributedLock) Close() {
-	dl.conn.Close()
+	return err == nil, holder, err
 }
 
 // Semaphore implements a distributed semaphore
@@ -220,16 +128,14 @@ func (lm *LockManager) NewSemaphore(name string, maxCount int, ttlSeconds int) *
 func (s *Semaphore) Acquire() (*DistributedLock, error) {
 	// Try each slot until we get one
 	for i := 0; i < s.maxCount; i++ {
-		lock, err := s.manager.NewLock(fmt.Sprintf("%s:slot:%d", s.name, i), s.ttl)
+		lock := s.manager.NewLock(fmt.Sprintf("%s:slot:%d", s.name, i), s.ttl)
+		acquired, err := lock.Acquire()
 		if err != nil {
-			continue
+			return nil, err
 		}
-
-		acquired, _ := lock.Acquire()
 		if acquired {
 			return lock, nil
 		}
-		lock.Close()
 	}
 
 	return nil, fmt.Errorf("semaphore full")
@@ -239,18 +145,20 @@ func main() {
 	fmt.Println("kvlite Distributed Locking Demo")
 	fmt.Println("================================")
 
-	lm := NewLockManager("localhost:6380")
+	lm, err := NewLockManager("localhost:6380")
+	if err != nil {
+		log.Fatal("Failed to connect:", err)
+	}
+	defer lm.Close()
 
 	// Example 1: Basic Lock Usage
 	fmt.Println("\n1. Basic Lock Acquisition")
 
-	lock1, err := lm.NewLock("resource:database", 30)
+	lock1 := lm.NewLock("resource:database", 30)
+	acquired, err := lock1.Acquire()
 	if err != nil {
-		log.Fatal("Failed to create lock:", err)
+		log.Fatal("Failed to acquire lock:", err)
 	}
-	defer lock1.Close()
-
-	acquired, _ := lock1.Acquire()
 	fmt.Printf("   Lock acquired: %v\n", acquired)
 
 	// Check if held
@@ -264,10 +172,8 @@ func main() {
 	// Example 2: Lock Contention
 	fmt.Println("\n2. Lock Contention Demo")
 
-	lock2a, _ := lm.NewLock("critical:section", 10)
-	lock2b, _ := lm.NewLock("critical:section", 10)
-	defer lock2a.Close()
-	defer lock2b.Close()
+	lock2a := lm.NewLock("critical:section", 10)
+	lock2b := lm.NewLock("critical:section", 10)
 
 	// First process acquires
 	acquired, _ = lock2a.Acquire()
@@ -286,8 +192,7 @@ func main() {
 	// Example 3: Lock with Retry
 	fmt.Println("\n3. Lock with Retry")
 
-	lock3, _ := lm.NewLock("retry:resource", 5)
-	defer lock3.Close()
+	lock3 := lm.NewLock("retry:resource", 5)
 
 	// Acquire with retries
 	acquired, _ = lock3.AcquireWithRetry(3, 100*time.Millisecond)
@@ -297,14 +202,13 @@ func main() {
 	// Example 4: Lock Extension
 	fmt.Println("\n4. Lock TTL Extension")
 
-	lock4, _ := lm.NewLock("long:operation", 5)
-	defer lock4.Close()
+	lock4 := lm.NewLock("long:operation", 5)
 
 	lock4.Acquire()
 	fmt.Println("   Lock acquired (TTL: 5 seconds)")
 
 	// Simulate long operation
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		time.Sleep(2 * time.Second)
 		extended, _ := lock4.Extend()
 		fmt.Printf("   Extended lock at %ds: %v\n", (i+1)*2, extended)
@@ -317,13 +221,12 @@ func main() {
 	var wg sync.WaitGroup
 	results := make(chan string, 5)
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
 
-			lock, _ := lm.NewLock("shared:resource", 3)
-			defer lock.Close()
+			lock := lm.NewLock("shared:resource", 3)
 
 			// Try to acquire with retries
 			acquired, _ := lock.AcquireWithRetry(5, 200*time.Millisecond)
@@ -355,7 +258,7 @@ func main() {
 	semaphore := lm.NewSemaphore("api:connections", 3, 10)
 
 	var semWg sync.WaitGroup
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		semWg.Add(1)
 		go func(workerID int) {
 			defer semWg.Done()
@@ -365,10 +268,7 @@ func main() {
 				fmt.Printf("   Worker %d: %v\n", workerID, err)
 				return
 			}
-			defer func() {
-				lock.Release()
-				lock.Close()
-			}()
+			defer lock.Release()
 
 			fmt.Printf("   Worker %d: acquired semaphore slot\n", workerID)
 			time.Sleep(1 * time.Second)
@@ -385,7 +285,6 @@ func main() {
 	fmt.Println("   - Use unique lock IDs per process")
 	fmt.Println("   - Extend TTL for long operations")
 	fmt.Println("   - Implement retry with backoff")
-	fmt.Println("   - Clean up: close connections after use")
 
 	fmt.Println("\nDistributed locking demo complete!")
 }

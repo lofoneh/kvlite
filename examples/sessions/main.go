@@ -4,15 +4,16 @@
 package main
 
 import (
-	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
-	"net"
-	"strings"
+	"strconv"
 	"time"
+
+	"github.com/lofoneh/kvlite/pkg/client"
 )
 
 // Session represents a user session
@@ -28,49 +29,28 @@ type Session struct {
 
 // SessionManager handles session operations
 type SessionManager struct {
-	conn   net.Conn
-	reader *bufio.Reader
-	writer *bufio.Writer
+	client *client.Client
 	ttl    int // Session TTL in seconds
 }
 
 // NewSessionManager creates a new session manager
 func NewSessionManager(addr string, ttlSeconds int) (*SessionManager, error) {
-	conn, err := net.Dial("tcp", addr)
+	c, err := client.NewClient(addr)
 	if err != nil {
 		return nil, err
 	}
-
-	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
-
-	// Read welcome message
-	reader.ReadString('\n')
-
-	return &SessionManager{
-		conn:   conn,
-		reader: reader,
-		writer: writer,
-		ttl:    ttlSeconds,
-	}, nil
+	return &SessionManager{client: c, ttl: ttlSeconds}, nil
 }
 
 // Close closes the connection
 func (sm *SessionManager) Close() {
-	sm.conn.Close()
+	sm.client.Close()
 }
 
-// sendCommand sends a command and returns the response
-func (sm *SessionManager) sendCommand(cmd string) (string, error) {
-	fmt.Fprintf(sm.writer, "%s\n", cmd)
-	sm.writer.Flush()
-
-	response, err := sm.reader.ReadString('\n')
-	if err != nil {
-		return "", err
-	}
-
-	return strings.TrimSpace(response), nil
+// store saves a value for as long as a session lasts
+func (sm *SessionManager) store(key, value string) error {
+	_, err := sm.client.Do("SETEX", key, strconv.Itoa(sm.ttl), value)
+	return err
 }
 
 // generateSessionID creates a secure random session ID
@@ -99,41 +79,28 @@ func (sm *SessionManager) CreateSession(userID int, username, role, ipAddress st
 	}
 
 	// Store with TTL using SETEX
-	key := fmt.Sprintf("session:%s", session.ID)
-	cmd := fmt.Sprintf("SETEX %s %d %s", key, sm.ttl, string(data))
-
-	response, err := sm.sendCommand(cmd)
-	if err != nil {
-		return nil, err
-	}
-
-	if response != "+OK" {
-		return nil, fmt.Errorf("failed to create session: %s", response)
+	if err := sm.store("session:"+session.ID, string(data)); err != nil {
+		return nil, fmt.Errorf("failed to create session: %w", err)
 	}
 
 	// Also maintain user -> session mapping for single-session enforcement
-	userSessionKey := fmt.Sprintf("user:session:%d", userID)
-	sm.sendCommand(fmt.Sprintf("SETEX %s %d %s", userSessionKey, sm.ttl, session.ID))
-
+	if err := sm.store(fmt.Sprintf("user:session:%d", userID), session.ID); err != nil {
+		return nil, fmt.Errorf("failed to create session: %w", err)
+	}
 	return session, nil
 }
 
 // GetSession retrieves a session by ID
 func (sm *SessionManager) GetSession(sessionID string) (*Session, error) {
-	key := fmt.Sprintf("session:%s", sessionID)
-	cmd := fmt.Sprintf("GET %s", key)
-
-	response, err := sm.sendCommand(cmd)
+	data, err := sm.client.Get("session:" + sessionID)
+	if errors.Is(err, client.ErrNotFound) {
+		return nil, fmt.Errorf("session not found")
+	}
 	if err != nil {
 		return nil, err
 	}
-
-	if strings.HasPrefix(response, "-ERR") {
-		return nil, fmt.Errorf("session not found")
-	}
-
 	var session Session
-	if err := json.Unmarshal([]byte(response), &session); err != nil {
+	if err := json.Unmarshal([]byte(data), &session); err != nil {
 		return nil, err
 	}
 
@@ -142,55 +109,39 @@ func (sm *SessionManager) GetSession(sessionID string) (*Session, error) {
 
 // RefreshSession extends the session TTL
 func (sm *SessionManager) RefreshSession(sessionID string) error {
-	key := fmt.Sprintf("session:%s", sessionID)
-	cmd := fmt.Sprintf("EXPIRE %s %d", key, sm.ttl)
-
-	response, err := sm.sendCommand(cmd)
+	reply, err := sm.client.Do("EXPIRE", "session:"+sessionID, strconv.Itoa(sm.ttl))
 	if err != nil {
 		return err
 	}
-
-	if response != "1" {
+	if reply == int64(0) {
 		return fmt.Errorf("session not found")
 	}
-
 	return nil
 }
 
 // InvalidateSession destroys a session
 func (sm *SessionManager) InvalidateSession(sessionID string) error {
-	// First get the session to find the user
-	session, err := sm.GetSession(sessionID)
-	if err == nil {
-		// Remove user -> session mapping
-		userSessionKey := fmt.Sprintf("user:session:%d", session.UserID)
-		sm.sendCommand(fmt.Sprintf("DELETE %s", userSessionKey))
+	keys := []string{"session:" + sessionID}
+
+	// Also remove the user -> session mapping
+	if session, err := sm.GetSession(sessionID); err == nil {
+		keys = append(keys, fmt.Sprintf("user:session:%d", session.UserID))
 	}
 
-	// Delete the session
-	key := fmt.Sprintf("session:%s", sessionID)
-	cmd := fmt.Sprintf("DELETE %s", key)
-
-	_, err = sm.sendCommand(cmd)
+	_, err := sm.client.Do("DEL", keys...)
 	return err
 }
 
 // GetUserSession gets the current session for a user
 func (sm *SessionManager) GetUserSession(userID int) (*Session, error) {
-	userSessionKey := fmt.Sprintf("user:session:%d", userID)
-	cmd := fmt.Sprintf("GET %s", userSessionKey)
-
-	response, err := sm.sendCommand(cmd)
+	sessionID, err := sm.client.Get(fmt.Sprintf("user:session:%d", userID))
+	if errors.Is(err, client.ErrNotFound) {
+		return nil, fmt.Errorf("no active session for user")
+	}
 	if err != nil {
 		return nil, err
 	}
-
-	if strings.HasPrefix(response, "-ERR") {
-		return nil, fmt.Errorf("no active session for user")
-	}
-
-	// Response is the session ID
-	return sm.GetSession(response)
+	return sm.GetSession(sessionID)
 }
 
 // InvalidateAllUserSessions invalidates all sessions for a user

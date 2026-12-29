@@ -1,7 +1,7 @@
 # kvlite
 
 [![CI](https://github.com/lofoneh/kvlite/actions/workflows/ci.yml/badge.svg)](https://github.com/lofoneh/kvlite/actions/workflows/ci.yml)
-[![Go Version](https://img.shields.io/badge/go-1.21+-00ADD8?logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/go-1.27+-00ADD8?logo=go)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
@@ -9,12 +9,14 @@ A fast, lightweight in-memory key-value store written in Go with persistence, TT
 
 ## Features
 
-- **Performance**: about 40-55 ns per in-process GET; about 75k GETs a second over TCP on one connection (see [Benchmarks](#benchmarks))
+- **Performance**: about 50 ns per in-process GET; about 100k GETs a second over TCP on one connection, or 900k with pipelining (see [Benchmarks](#benchmarks))
 - **Persistence**: Write-Ahead Log (WAL) with crash recovery
 - **TTL Support**: Per-key expiration with lazy and background cleanup
 - **Snapshots**: Point-in-time snapshots for efficient compaction
 - **Analytics**: Track access patterns, detect hot keys, suggest TTLs
-- **Redis-like Protocol**: Familiar command syntax over TCP
+- **Redis Protocol**: Works with `redis-cli` and Redis client libraries
+- **Atomic Operations**: Compare-and-set, compare-and-delete, and all-or-nothing changes to many keys
+- **Security**: Password and TLS
 - **Zero Dependencies**: Pure Go standard library
 
 ## Quick Start
@@ -26,17 +28,20 @@ make build
 # Run server
 ./bin/kvlite
 
-# Connect with netcat or telnet
-nc localhost 6380
+# Connect with redis-cli, or any Redis client library
+redis-cli -p 6380
 ```
 
 ```
-+OK kvlite ready
-SET greeting "Hello, World!"
-+OK
-GET greeting
-Hello, World!
+127.0.0.1:6380> SET greeting "Hello, World!"
+OK
+127.0.0.1:6380> GET greeting
+"Hello, World!"
 ```
+
+Tested with go-redis, redis-py, node-redis, ioredis and Jedis. kvlite stores
+strings only, and doesn't have transactions, pub/sub or scripts. The
+[API Reference](docs/API_REFERENCE.md) lists all commands.
 
 ## Installation
 
@@ -52,10 +57,11 @@ make build
 
 ```bash
 docker build -t kvlite .
-docker run -p 6380:6380 -v kvlite-data:/app/data kvlite
+docker run -p 127.0.0.1:6380:6380 -v kvlite-data:/app/data kvlite
 ```
 
-The named volume keeps your data when the container is removed.
+The named volume keeps your data when the container is removed. Before you let other
+machines connect, set a password. See [Security](docs/SECURITY.md).
 
 ## Commands
 
@@ -64,10 +70,15 @@ The named volume keeps your data when the container is removed.
 | Command | Description | Example |
 |---------|-------------|---------|
 | `SET key value` | Store a value | `SET name Alice` |
+| `SET key value NX EX seconds` | Store a value that expires, if there is none | `SET lock me NX EX 30` |
+| `SET key value IFEQ old` | Store a value if the current one is `old` | `SET name Bob IFEQ Alice` |
 | `GET key` | Retrieve a value | `GET name` |
-| `DELETE key` | Remove a key | `DELETE name` |
+| `DEL key ...` | Delete keys | `DEL name` |
+| `DELEX key IFEQ value` | Delete a key if it has this value | `DELEX lock IFEQ me` |
+| `GETDEL key` | Retrieve a value and delete it | `GETDEL token` |
 | `EXISTS key` | Check if key exists | `EXISTS name` |
 | `KEYS pattern` | List keys matching pattern | `KEYS user:*` |
+| `SCAN cursor` | List keys in small steps | `SCAN 0 MATCH user:*` |
 
 ### TTL Operations
 
@@ -75,8 +86,11 @@ The named volume keeps your data when the container is removed.
 |---------|-------------|---------|
 | `SETEX key seconds value` | Set with expiration | `SETEX session 3600 data` |
 | `EXPIRE key seconds` | Set TTL on existing key | `EXPIRE name 60` |
+| `EXPIREAT key time` | Expire at a Unix time | `EXPIREAT name 1798761600` |
 | `TTL key` | Get remaining TTL | `TTL session` |
 | `PERSIST key` | Remove TTL | `PERSIST session` |
+
+`PSETEX`, `PEXPIRE`, `PEXPIREAT` and `PTTL` do the same in milliseconds.
 
 ### Batch Operations
 
@@ -84,7 +98,6 @@ The named volume keeps your data when the container is removed.
 |---------|-------------|---------|
 | `MSET k1 v1 k2 v2` | Set multiple keys | `MSET a 1 b 2 c 3` |
 | `MGET k1 k2 k3` | Get multiple keys | `MGET a b c` |
-| `MDEL k1 k2 k3` | Delete multiple keys | `MDEL a b c` |
 
 ### Counter Operations
 
@@ -92,6 +105,8 @@ The named volume keeps your data when the container is removed.
 |---------|-------------|---------|
 | `INCR key` | Increment by 1 | `INCR counter` |
 | `DECR key` | Decrement by 1 | `DECR counter` |
+| `INCRBY key n` | Increment by n | `INCRBY counter 10` |
+| `DECRBY key n` | Decrement by n | `DECRBY counter 10` |
 
 ### String Operations
 
@@ -106,11 +121,12 @@ The named volume keeps your data when the container is removed.
 |---------|-------------|
 | `PING` | Health check (returns PONG) |
 | `INFO` | Server information |
+| `DBSIZE` | Number of keys |
 | `STATS` | Detailed statistics |
 | `HEALTH` | Health check (JSON) |
-| `SYNC` | Force WAL flush |
+| `FSYNC` | Force WAL flush |
 | `COMPACT` | Force compaction |
-| `CLEAR` | Delete all keys |
+| `FLUSHALL` | Delete all keys |
 | `QUIT` | Close connection |
 
 ### Analytics Operations
@@ -131,6 +147,9 @@ The named volume keeps your data when the container is removed.
   --host 0.0.0.0 \
   --port 6380 \
   --max-connections 1000 \
+  --idle-timeout 5m \
+  --password-file ./password \
+  --tls-cert ./cert.pem --tls-key ./key.pem \
   --wal-path ./data \
   --sync-mode \
   --enable-analytics
@@ -143,6 +162,9 @@ The named volume keeps your data when the container is removed.
 | `KVLITE_HOST` | Bind address | `localhost` |
 | `KVLITE_PORT` | Listen port | `6380` |
 | `KVLITE_MAX_CONNECTIONS` | Connection limit (0=unlimited) | `0` |
+| `KVLITE_PASSWORD` | Password that clients must send | none |
+| `KVLITE_TLS_CERT` | Certificate file (PEM) | none |
+| `KVLITE_TLS_KEY` | Private key file (PEM) | none |
 
 ## Architecture
 
@@ -205,22 +227,25 @@ make check
 
 ## Benchmarks
 
-Measured with `go test -bench . -benchmem` on an Intel Core 7 150U (4 CPUs, Go 1.26, Docker), Nov 2026.
-Store and Engine run in-process; Client goes over TCP on loopback, one request at a time.
+Measured with `go test -bench . -benchmem` on an Intel Core 7 150U (4 CPUs, Go 1.27, Docker), Dec 2026.
+Store and Engine run in-process. The others go over TCP on loopback with one connection: Client sends
+one request at a time, and Pipelined 100 at a time.
 
 ```
-BenchmarkStore_Get     40.9 ns/op     0 B/op    0 allocs/op
-BenchmarkStore_Set     73.9 ns/op    24 B/op    1 allocs/op
-BenchmarkEngine_Get    54.8 ns/op     0 B/op    0 allocs/op
-BenchmarkEngine_Set    2808 ns/op   368 B/op   14 allocs/op   (WAL write)
-BenchmarkClient_Get   13257 ns/op   176 B/op    8 allocs/op   (TCP)
-BenchmarkClient_Set   17912 ns/op   581 B/op   23 allocs/op   (TCP)
+BenchmarkStore_Get              47.5 ns/op     0 B/op    0 allocs/op
+BenchmarkStore_Set              65.6 ns/op    24 B/op    1 allocs/op
+BenchmarkEngine_Get             46.9 ns/op     0 B/op    0 allocs/op
+BenchmarkEngine_Set             1107 ns/op    24 B/op    1 allocs/op   (WAL write)
+BenchmarkClient_Get             9533 ns/op   128 B/op    7 allocs/op   (TCP)
+BenchmarkClient_Set            11205 ns/op   152 B/op    9 allocs/op   (TCP)
+BenchmarkServer_GETPipelined    1107 ns/op    57 B/op    5 allocs/op   (TCP)
 ```
-
 ## Documentation
 
 - [Quick Start Guide](docs/QUICKSTART.md)
 - [API Reference](docs/API_REFERENCE.md)
+- [Security](docs/SECURITY.md) - Password, TLS and connection limits
+- [Storage](docs/STORAGE.md) - Files, durability, backups and upgrading
 - [Testing Guide](docs/TESTING.md)
 - [Changelog](docs/CHANGELOG.md)
 

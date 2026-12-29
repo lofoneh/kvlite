@@ -283,17 +283,15 @@ func TestEngine_IncrByIsAtomic(t *testing.T) {
 	const total = goroutines * perGoroutine
 
 	var wg sync.WaitGroup
-	for i := 0; i < goroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < perGoroutine; j++ {
+	for range goroutines {
+		wg.Go(func() {
+			for range perGoroutine {
 				if _, err := engine.IncrBy("counter", 1); err != nil {
 					t.Errorf("IncrBy: %v", err)
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

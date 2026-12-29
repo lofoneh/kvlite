@@ -2,334 +2,136 @@
 package tests
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
-	"net"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/lofoneh/kvlite/internal/config"
 	"github.com/lofoneh/kvlite/internal/engine"
 	"github.com/lofoneh/kvlite/pkg/api"
+	"github.com/lofoneh/kvlite/pkg/client"
 )
 
-// TestServer is a helper for integration tests
-type TestServer struct {
-	server *api.Server
-	engine *engine.Engine
-	addr   string
-}
-
-func setupTestServer(t *testing.T) *TestServer {
-	tmpDir := t.TempDir()
-
-	cfg := &config.Config{
-		Host:           "localhost",
-		Port:           0, // Random port - OS will assign available port
-		MaxConnections: 0,
-	}
-
-	eng, err := engine.New(engine.Options{
-		WALPath:         tmpDir,
-		SyncMode:        false,
-		EnableAnalytics: true,
-	})
-	if err != nil {
-		t.Fatalf("Failed to create engine: %v", err)
-	}
-
-	server := api.NewServer(cfg, eng)
-	serve(t, server)
-
-	return &TestServer{
-		server: server,
-		engine: eng,
-		addr:   server.Addr(), // Use actual address from listener
-	}
-}
-
-// serve starts server in the background. It is ready for connections, and its
-// address is known, when serve returns.
-func serve(tb testing.TB, server *api.Server) {
+// startServer runs a server that keeps its data in dir, and returns a client
+// for it. The caller must call stop.
+func startServer(tb testing.TB, dir string) (c *client.Client, stop func()) {
 	tb.Helper()
+	eng, err := engine.New(engine.Options{WALPath: dir, EnableAnalytics: true})
+	if err != nil {
+		tb.Fatalf("Failed to create engine: %v", err)
+	}
+	server := api.NewServer(&config.Config{Host: "localhost"}, eng) // on a free port
 	if err := server.Listen(); err != nil {
 		tb.Fatalf("Server failed to start: %v", err)
 	}
 	go func() { _ = server.Start() }()
+
+	c, err = client.NewClient(server.Addr())
+	if err != nil {
+		tb.Fatalf("Failed to connect: %v", err)
+	}
+	return c, func() {
+		c.Close()
+		_ = server.Shutdown()
+		eng.Close()
+	}
 }
 
-func (ts *TestServer) sendCommand(t *testing.T, cmd string) string {
-	conn, err := net.Dial("tcp", ts.addr)
-	if err != nil {
-		t.Fatalf("Failed to connect: %v", err)
+func do(t *testing.T, c *client.Client, want any, cmd string, args ...string) {
+	t.Helper()
+	if got, err := c.Do(cmd, args...); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("%s %q = %#v, %v; want %#v", cmd, args, got, err, want)
 	}
-	defer conn.Close()
-
-	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
-
-	// Read welcome
-	_, err = reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("Failed to read welcome: %v", err)
-	}
-
-	// Send command
-	fmt.Fprintf(writer, "%s\n", cmd)
-	writer.Flush()
-
-	// Read response
-	response, err := reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("Failed to read response: %v", err)
-	}
-
-	return response[:len(response)-1] // Remove trailing newline
 }
-
-func (ts *TestServer) close() {
-	_ = ts.server.Shutdown()
-	ts.engine.Close()
-}
-
-// Integration Tests
 
 func TestIntegration_BasicOperations(t *testing.T) {
-	ts := setupTestServer(t)
-	defer ts.close()
+	c, stop := startServer(t, t.TempDir())
+	defer stop()
 
-	// SET
-	response := ts.sendCommand(t, "SET key1 value1")
-	if response != "+OK" {
-		t.Errorf("SET failed: %s", response)
-	}
-
-	// GET
-	response = ts.sendCommand(t, "GET key1")
-	if response != "value1" {
-		t.Errorf("GET failed: expected value1, got %s", response)
-	}
-
-	// DELETE
-	response = ts.sendCommand(t, "DELETE key1")
-	if response != "+OK" {
-		t.Errorf("DELETE failed: %s", response)
-	}
-
-	// GET after DELETE
-	response = ts.sendCommand(t, "GET key1")
-	if response != "-ERR key not found" {
-		t.Errorf("GET after DELETE should fail: %s", response)
-	}
+	do(t, c, "OK", "SET", "key", "value")
+	do(t, c, "value", "GET", "key")
+	do(t, c, int64(1), "DEL", "key")
+	do(t, c, nil, "GET", "key")
 }
 
 func TestIntegration_TTL(t *testing.T) {
-	ts := setupTestServer(t)
-	defer ts.close()
+	c, stop := startServer(t, t.TempDir())
+	defer stop()
 
-	// SETEX
-	response := ts.sendCommand(t, "SETEX temp 2 value")
-	if response != "+OK" {
-		t.Errorf("SETEX failed: %s", response)
-	}
-
-	// GET immediately
-	response = ts.sendCommand(t, "GET temp")
-	if response != "value" {
-		t.Errorf("GET failed: %s", response)
-	}
-
-	// Wait for expiration
-	time.Sleep(3 * time.Second)
-
-	// GET after expiration
-	response = ts.sendCommand(t, "GET temp")
-	if response != "-ERR key not found" {
-		t.Errorf("Key should be expired: %s", response)
-	}
+	do(t, c, "OK", "SETEX", "temp", "1", "value")
+	do(t, c, "value", "GET", "temp")
+	time.Sleep(1200 * time.Millisecond)
+	do(t, c, nil, "GET", "temp")
 }
 
 func TestIntegration_ConcurrentClients(t *testing.T) {
-	ts := setupTestServer(t)
-	defer ts.close()
+	c, stop := startServer(t, t.TempDir())
+	defer stop()
 
-	done := make(chan bool)
-	errors := make(chan error, 10)
-
-	// Spawn 10 concurrent clients
-	for i := 0; i < 10; i++ {
-		go func(id int) {
-			defer func() { done <- true }()
-
-			for j := 0; j < 10; j++ {
-				key := fmt.Sprintf("key%d_%d", id, j)
-				value := fmt.Sprintf("value%d_%d", id, j)
-
-				// SET
-				response := ts.sendCommand(t, fmt.Sprintf("SET %s %s", key, value))
-				if response != "+OK" {
-					errors <- fmt.Errorf("SET failed for %s: %s", key, response)
-					return
+	var wg sync.WaitGroup
+	for id := range 10 {
+		wg.Go(func() {
+			for i := range 20 {
+				key, value := fmt.Sprintf("key%d_%d", id, i), fmt.Sprintf("value%d_%d", id, i)
+				if err := c.Set(key, value); err != nil {
+					t.Errorf("Set(%s): %v", key, err)
 				}
-
-				// GET
-				response = ts.sendCommand(t, fmt.Sprintf("GET %s", key))
-				if response != value {
-					errors <- fmt.Errorf("GET failed for %s: expected %s, got %s", key, value, response)
-					return
+				if got, err := c.Get(key); err != nil || got != value {
+					t.Errorf("Get(%s) = %q, %v; want %q", key, got, err, value)
 				}
 			}
-		}(i)
+		})
 	}
-
-	// Wait for all clients
-	for i := 0; i < 10; i++ {
-		<-done
-	}
-
-	close(errors)
-	for err := range errors {
-		t.Error(err)
-	}
+	wg.Wait()
+	do(t, c, int64(200), "DBSIZE")
 }
 
 func TestIntegration_Persistence(t *testing.T) {
-	tmpDir := t.TempDir()
+	dir := t.TempDir()
+	const binary = "line one\r\nline two \x00\xff"
 
-	// Create first server with random port
-	cfg1 := &config.Config{
-		Host: "localhost",
-		Port: 0, // Random port
+	c, stop := startServer(t, dir)
+	do(t, c, "OK", "SET", "text", "in the snapshot")
+	do(t, c, "OK", "SET", "deleted", "v")
+	do(t, c, "OK", "COMPACT")
+	do(t, c, "OK", "SET", "binary", binary)
+	do(t, c, "OK", "SETEX", "temp", "100", "v")
+	do(t, c, int64(1), "DEL", "deleted")
+	stop()
+
+	c, stop = startServer(t, dir)
+	defer stop()
+	do(t, c, "in the snapshot", "GET", "text")
+	do(t, c, binary, "GET", "binary")
+	if _, err := c.Get("deleted"); !errors.Is(err, client.ErrNotFound) {
+		t.Errorf("a deleted key came back (err = %v)", err)
 	}
-
-	eng1, err := engine.New(engine.Options{
-		WALPath:  tmpDir,
-		SyncMode: false,
-	})
-	if err != nil {
-		t.Fatalf("Failed to create engine: %v", err)
+	if ttl, err := c.Do("TTL", "temp"); err != nil || ttl.(int64) < 90 || ttl.(int64) > 100 {
+		t.Errorf("TTL after a restart = %v, %v; want about 100", ttl, err)
 	}
-
-	server1 := api.NewServer(cfg1, eng1)
-	serve(t, server1)
-
-	addr1 := server1.Addr()
-
-	// Write data
-	conn, err := net.Dial("tcp", addr1)
-	if err != nil {
-		t.Fatalf("Failed to connect: %v", err)
-	}
-	writer := bufio.NewWriter(conn)
-	reader := bufio.NewReader(conn)
-	_, _ = reader.ReadString('\n') // Welcome
-
-	fmt.Fprintf(writer, "SET persist test_value\n")
-	_ = writer.Flush()
-	_, _ = reader.ReadString('\n')
-
-	// IMPORTANT: Close connection BEFORE shutting down server
-	conn.Close()
-
-	// Close first server
-	_ = server1.Shutdown()
-	eng1.Close()
-
-	time.Sleep(100 * time.Millisecond)
-
-	// Create second server with same data directory
-	cfg2 := &config.Config{
-		Host: "localhost",
-		Port: 0, // Random port
-	}
-
-	eng2, err := engine.New(engine.Options{
-		WALPath:  tmpDir,
-		SyncMode: false,
-	})
-	if err != nil {
-		t.Fatalf("Failed to create engine: %v", err)
-	}
-
-	server2 := api.NewServer(cfg2, eng2)
-	serve(t, server2)
-
-	addr2 := server2.Addr()
-
-	// Verify data persisted
-	conn, err = net.Dial("tcp", addr2)
-	if err != nil {
-		t.Fatalf("Failed to connect: %v", err)
-	}
-	writer = bufio.NewWriter(conn)
-	reader = bufio.NewReader(conn)
-	_, _ = reader.ReadString('\n') // Welcome
-
-	fmt.Fprintf(writer, "GET persist\n")
-	_ = writer.Flush()
-	response, _ := reader.ReadString('\n')
-
-	// Close connection BEFORE shutting down server
-	conn.Close()
-
-	if response[:len(response)-1] != "test_value" {
-		t.Errorf("Data not persisted: %s", response)
-	}
-
-	_ = server2.Shutdown()
-	eng2.Close()
 }
 
 func TestIntegration_Analytics(t *testing.T) {
-	ts := setupTestServer(t)
-	defer ts.close()
+	c, stop := startServer(t, t.TempDir())
+	defer stop()
 
-	// Generate access pattern
-	for i := 0; i < 50; i++ {
-		ts.sendCommand(t, "SET key1 value1")
-		ts.sendCommand(t, "GET key1")
+	for range 50 {
+		do(t, c, "OK", "SET", "busy", "v")
+		do(t, c, "v", "GET", "busy")
 	}
-
-	// Check analytics
-	response := ts.sendCommand(t, "ANALYZE key1")
-	if response == "-ERR analytics not enabled or key not found" {
-		t.Error("Analytics should be enabled")
-	}
-
-	// Check hot keys
-	response = ts.sendCommand(t, "HOTKEYS 5")
-	if response == "-ERR analytics not enabled" {
-		t.Error("Analytics should be enabled")
-	}
+	do(t, c, "OK", "SET", "quiet", "v")
+	do(t, c, []any{[]any{"busy", int64(50), int64(50)}}, "HOTKEYS", "1")
 }
 
-// Benchmark Tests
-
 func BenchmarkIntegration_SET(b *testing.B) {
-	tmpDir := b.TempDir()
-	cfg := &config.Config{Host: "localhost", Port: 0}
-	eng, _ := engine.New(engine.Options{WALPath: tmpDir})
-	server := api.NewServer(cfg, eng)
-	serve(b, server)
-
-	addr := server.Addr()
-
-	defer func() {
-		_ = server.Shutdown()
-		eng.Close()
-	}()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		conn, _ := net.Dial("tcp", addr)
-		writer := bufio.NewWriter(conn)
-		reader := bufio.NewReader(conn)
-		_, _ = reader.ReadString('\n')
-
-		fmt.Fprintf(writer, "SET bench value\n")
-		_ = writer.Flush()
-		_, _ = reader.ReadString('\n')
-
-		conn.Close()
+	c, stop := startServer(b, b.TempDir())
+	defer stop()
+	for b.Loop() {
+		if err := c.Set("bench", "value"); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -2,9 +2,11 @@
 package api
 
 import (
-	"bufio"
 	"fmt"
+	"io"
+	"math"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -12,43 +14,31 @@ import (
 
 	"github.com/lofoneh/kvlite/internal/config"
 	"github.com/lofoneh/kvlite/internal/engine"
+	"github.com/lofoneh/kvlite/internal/resp"
+	"github.com/lofoneh/kvlite/internal/version"
 )
 
-// TestHelper provides a test server setup
+// testHelper is a running server
 type testHelper struct {
 	server *Server
 	engine *engine.Engine
 	addr   string
-	t      *testing.T
+	t      testing.TB
 }
 
-func setupTestHelper(t *testing.T) *testHelper {
-	tmpDir := t.TempDir()
+func setupTestHelper(t testing.TB) *testHelper {
+	return setupWithConfig(t, &config.Config{Host: "localhost"}, true)
+}
 
-	cfg := &config.Config{
-		Host:           "localhost",
-		Port:           0, // Random port
-		MaxConnections: 0,
-	}
-
-	eng, err := engine.New(engine.Options{
-		WALPath:         tmpDir,
-		SyncMode:        false,
-		EnableAnalytics: true,
-	})
+func setupWithConfig(t testing.TB, cfg *config.Config, analytics bool) *testHelper {
+	t.Helper()
+	eng, err := engine.New(engine.Options{WALPath: t.TempDir(), EnableAnalytics: analytics})
 	if err != nil {
 		t.Fatalf("Failed to create engine: %v", err)
 	}
-
 	server := NewServer(cfg, eng)
 	serve(t, server)
-
-	return &testHelper{
-		server: server,
-		engine: eng,
-		addr:   server.Addr(),
-		t:      t,
-	}
+	return &testHelper{server: server, engine: eng, addr: server.Addr(), t: t}
 }
 
 // serve starts server in the background. It is ready for connections, and its
@@ -66,909 +56,358 @@ func (h *testHelper) close() {
 	h.engine.Close()
 }
 
-func (h *testHelper) sendCommand(cmd string) string {
+// testConn is a client connection
+type testConn struct {
+	net.Conn
+	r *resp.Reader
+	t testing.TB
+}
+
+func (h *testHelper) connect() *testConn {
+	h.t.Helper()
 	conn, err := net.Dial("tcp", h.addr)
 	if err != nil {
 		h.t.Fatalf("Failed to connect: %v", err)
 	}
-	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	return &testConn{Conn: conn, r: resp.NewReader(conn), t: h.t}
+}
 
-	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
+func (c *testConn) send(data string) {
+	c.t.Helper()
+	if _, err := io.WriteString(c, data); err != nil {
+		c.t.Fatalf("Failed to send: %v", err)
+	}
+}
 
-	// Read welcome
-	_, err = reader.ReadString('\n')
+func (c *testConn) reply() any {
+	c.t.Helper()
+	reply, err := c.r.ReadReply()
 	if err != nil {
-		h.t.Fatalf("Failed to read welcome: %v", err)
+		c.t.Fatalf("Failed to read reply: %v", err)
 	}
-
-	// Send command
-	fmt.Fprintf(writer, "%s\n", cmd)
-	writer.Flush()
-
-	// Read response
-	response, err := reader.ReadString('\n')
-	if err != nil {
-		h.t.Fatalf("Failed to read response: %v", err)
-	}
-
-	return strings.TrimSuffix(response, "\n")
+	return reply
 }
 
-func (h *testHelper) sendMultilineCommand(cmd string) []string {
-	conn, err := net.Dial("tcp", h.addr)
-	if err != nil {
-		h.t.Fatalf("Failed to connect: %v", err)
-	}
-	defer conn.Close()
-
-	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
-
-	// Read welcome
-	_, err = reader.ReadString('\n')
-	if err != nil {
-		h.t.Fatalf("Failed to read welcome: %v", err)
-	}
-
-	// Send command
-	fmt.Fprintf(writer, "%s\n", cmd)
-	writer.Flush()
-
-	// Read all lines until empty response or timeout
-	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-	var responses []string
-	for {
-		response, err := reader.ReadString('\n')
-		if err != nil {
-			break
-		}
-		responses = append(responses, strings.TrimSuffix(response, "\n"))
-	}
-
-	return responses
-}
-
-// Basic Command Tests
-
-func TestServer_PING(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("PING")
-	if response != "+PONG" {
-		t.Errorf("Expected +PONG, got %s", response)
+// expectClosed checks that the server closed the connection without sending
+// anything else.
+func (c *testConn) expectClosed() {
+	c.t.Helper()
+	if reply, err := c.r.ReadReply(); err == nil {
+		c.t.Errorf("got %#v, want a closed connection", reply)
+	} else if nerr, ok := err.(net.Error); ok && nerr.Timeout() {
+		c.t.Error("the connection is still open")
 	}
 }
 
-func TestServer_SET_GET(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// SET
-	response := h.sendCommand("SET testkey testvalue")
-	if response != "+OK" {
-		t.Errorf("SET failed: %s", response)
-	}
-
-	// GET
-	response = h.sendCommand("GET testkey")
-	if response != "testvalue" {
-		t.Errorf("GET failed: expected testvalue, got %s", response)
-	}
+// do sends an inline command
+func (c *testConn) do(command string) any {
+	c.t.Helper()
+	c.send(command + "\r\n")
+	return c.reply()
 }
 
-func TestServer_SET_ValueWithSpaces(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// SET with multi-word value
-	response := h.sendCommand("SET greeting hello world from kvlite")
-	if response != "+OK" {
-		t.Errorf("SET failed: %s", response)
-	}
-
-	// GET
-	response = h.sendCommand("GET greeting")
-	if response != "hello world from kvlite" {
-		t.Errorf("GET failed: expected 'hello world from kvlite', got '%s'", response)
-	}
-}
-
-func TestServer_SET_MissingArgs(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("SET onlykey")
-	if !strings.HasPrefix(response, "-ERR") {
-		t.Errorf("Expected error for SET with missing value, got: %s", response)
-	}
-}
-
-func TestServer_GET_NonExistent(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("GET nonexistent")
-	if response != "-ERR key not found" {
-		t.Errorf("Expected '-ERR key not found', got: %s", response)
-	}
-}
-
-func TestServer_DELETE(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// Setup
-	h.sendCommand("SET delkey value")
-
-	// DELETE
-	response := h.sendCommand("DELETE delkey")
-	if response != "+OK" {
-		t.Errorf("DELETE failed: %s", response)
-	}
-
-	// Verify deleted
-	response = h.sendCommand("GET delkey")
-	if response != "-ERR key not found" {
-		t.Errorf("Key should be deleted")
-	}
-}
-
-func TestServer_DEL_Alias(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET aliaskey value")
-
-	// DEL (alias for DELETE)
-	response := h.sendCommand("DEL aliaskey")
-	if response != "+OK" {
-		t.Errorf("DEL failed: %s", response)
-	}
-}
-
-func TestServer_DELETE_NonExistent(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("DELETE nonexistent")
-	if response != "-ERR key not found" {
-		t.Errorf("Expected error for deleting non-existent key, got: %s", response)
-	}
-}
-
-func TestServer_EXISTS(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET existskey value")
-
-	// EXISTS for existing key
-	response := h.sendCommand("EXISTS existskey")
-	if response != "1" {
-		t.Errorf("Expected 1, got %s", response)
-	}
-
-	// EXISTS for non-existing key
-	response = h.sendCommand("EXISTS nonexistent")
-	if response != "0" {
-		t.Errorf("Expected 0, got %s", response)
-	}
-}
-
-// TTL Command Tests
-
-func TestServer_SETEX(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("SETEX tempkey 60 tempvalue")
-	if response != "+OK" {
-		t.Errorf("SETEX failed: %s", response)
-	}
-
-	response = h.sendCommand("GET tempkey")
-	if response != "tempvalue" {
-		t.Errorf("GET after SETEX failed: %s", response)
-	}
-
-	// Check TTL is set
-	response = h.sendCommand("TTL tempkey")
-	if response == "-1" || response == "-2" {
-		t.Errorf("Expected positive TTL, got %s", response)
-	}
-}
-
-func TestServer_SETEX_InvalidTTL(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("SETEX key invalid value")
-	if !strings.HasPrefix(response, "-ERR") {
-		t.Errorf("Expected error for invalid TTL, got: %s", response)
-	}
-
-	response = h.sendCommand("SETEX key 0 value")
-	if !strings.HasPrefix(response, "-ERR") {
-		t.Errorf("Expected error for zero TTL, got: %s", response)
-	}
-
-	response = h.sendCommand("SETEX key -5 value")
-	if !strings.HasPrefix(response, "-ERR") {
-		t.Errorf("Expected error for negative TTL, got: %s", response)
-	}
-}
-
-func TestServer_EXPIRE(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET expirekey value")
-
-	// EXPIRE
-	response := h.sendCommand("EXPIRE expirekey 120")
-	if response != "1" {
-		t.Errorf("EXPIRE failed: %s", response)
-	}
-
-	// Verify TTL is set
-	response = h.sendCommand("TTL expirekey")
-	if response == "-1" {
-		t.Errorf("Expected TTL to be set")
-	}
-}
-
-func TestServer_EXPIRE_NonExistent(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("EXPIRE nonexistent 60")
-	if response != "0" {
-		t.Errorf("Expected 0 for EXPIRE on non-existent key, got: %s", response)
-	}
-}
-
-func TestServer_TTL_NoExpiration(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET noexpire value")
-
-	response := h.sendCommand("TTL noexpire")
-	if response != "-1" {
-		t.Errorf("Expected -1 for key with no TTL, got: %s", response)
-	}
-}
-
-func TestServer_TTL_NonExistent(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("TTL nonexistent")
-	if response != "-2" {
-		t.Errorf("Expected -2 for non-existent key, got: %s", response)
-	}
-}
-
-func TestServer_PERSIST(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SETEX persistkey 60 value")
-
-	// PERSIST
-	response := h.sendCommand("PERSIST persistkey")
-	if response != "1" {
-		t.Errorf("PERSIST failed: %s", response)
-	}
-
-	// Verify TTL removed
-	response = h.sendCommand("TTL persistkey")
-	if response != "-1" {
-		t.Errorf("Expected -1 after PERSIST, got: %s", response)
-	}
-}
-
-// Key Operations Tests
-
-func TestServer_KEYS(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET user:1 alice")
-	h.sendCommand("SET user:2 bob")
-	h.sendCommand("SET config:app production")
-
-	// All keys - response is multiline, read all lines
-	responses := h.sendMultilineCommand("KEYS *")
-	fullResponse := strings.Join(responses, "\n")
-	if !strings.Contains(fullResponse, "user:1") || !strings.Contains(fullResponse, "user:2") {
-		t.Errorf("KEYS * should return all keys: %s", fullResponse)
-	}
-
-	// Pattern matching
-	responses = h.sendMultilineCommand("KEYS user:*")
-	fullResponse = strings.Join(responses, "\n")
-	if !strings.Contains(fullResponse, "user:1") || !strings.Contains(fullResponse, "user:2") {
-		t.Errorf("KEYS user:* should match user keys: %s", fullResponse)
-	}
-	if strings.Contains(fullResponse, "config:app") {
-		t.Errorf("KEYS user:* should not match config keys: %s", fullResponse)
-	}
-}
-
-func TestServer_KEYS_Empty(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("KEYS *")
-	if response != "(empty list)" {
-		t.Errorf("Expected (empty list), got: %s", response)
-	}
-}
-
-func TestServer_SCAN(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// Setup some keys
-	for i := 0; i < 20; i++ {
-		h.sendCommand(fmt.Sprintf("SET key%d value%d", i, i))
-	}
-
-	// SCAN with cursor 0
-	response := h.sendCommand("SCAN 0 COUNT 5")
-	lines := strings.Split(response, "\n")
-	if len(lines) < 1 {
-		t.Errorf("SCAN should return cursor and keys: %s", response)
-	}
-}
-
-func TestServer_SCAN_InvalidCursor(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("SCAN invalid")
-	if !strings.HasPrefix(response, "-ERR") {
-		t.Errorf("Expected error for invalid cursor, got: %s", response)
-	}
-}
-
-// Batch Operations Tests
-
-func TestServer_MSET_MGET(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// MSET
-	response := h.sendCommand("MSET key1 value1 key2 value2 key3 value3")
-	if response != "+OK" {
-		t.Errorf("MSET failed: %s", response)
-	}
-
-	// MGET - multiline response
-	responses := h.sendMultilineCommand("MGET key1 key2 key3")
-	fullResponse := strings.Join(responses, "\n")
-	if !strings.Contains(fullResponse, "value1") || !strings.Contains(fullResponse, "value2") {
-		t.Errorf("MGET failed: %s", fullResponse)
-	}
-}
-
-func TestServer_MGET_MixedExistence(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET exists value")
-
-	// MGET - multiline response
-	responses := h.sendMultilineCommand("MGET exists nonexistent")
-	fullResponse := strings.Join(responses, "\n")
-	if !strings.Contains(fullResponse, "value") || !strings.Contains(fullResponse, "(nil)") {
-		t.Errorf("MGET should show (nil) for missing keys: %s", fullResponse)
-	}
-}
-
-func TestServer_MDEL(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET del1 value1")
-	h.sendCommand("SET del2 value2")
-	h.sendCommand("SET del3 value3")
-
-	response := h.sendCommand("MDEL del1 del2 nonexistent")
-	if response != "2" {
-		t.Errorf("Expected 2 deleted, got: %s", response)
-	}
-}
-
-// Counter Operations Tests
-
-func TestServer_INCR(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// INCR on non-existent key
-	response := h.sendCommand("INCR counter")
-	if response != "1" {
-		t.Errorf("Expected 1, got: %s", response)
-	}
-
-	// INCR again
-	response = h.sendCommand("INCR counter")
-	if response != "2" {
-		t.Errorf("Expected 2, got: %s", response)
-	}
-}
-
-func TestServer_INCR_NonInteger(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET notanumber hello")
-
-	response := h.sendCommand("INCR notanumber")
-	if !strings.HasPrefix(response, "-ERR") {
-		t.Errorf("Expected error for non-integer, got: %s", response)
-	}
-}
-
-func TestServer_DECR(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET counter 10")
-
-	response := h.sendCommand("DECR counter")
-	if response != "9" {
-		t.Errorf("Expected 9, got: %s", response)
-	}
-
-	// DECR on non-existent
-	response = h.sendCommand("DECR newcounter")
-	if response != "-1" {
-		t.Errorf("Expected -1, got: %s", response)
-	}
-}
-
-// String Operations Tests
-
-func TestServer_APPEND(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET greeting Hello")
-
-	response := h.sendCommand("APPEND greeting World")
-	if response != "10" { // "HelloWorld" = 10 chars
-		t.Errorf("Expected 10, got: %s", response)
-	}
-
-	response = h.sendCommand("GET greeting")
-	if response != "HelloWorld" {
-		t.Errorf("Expected HelloWorld, got: %s", response)
-	}
-}
-
-func TestServer_APPEND_NewKey(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("APPEND newkey value")
-	if response != "5" {
-		t.Errorf("Expected 5, got: %s", response)
-	}
-}
-
-func TestServer_STRLEN(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET mykey Hello")
-
-	response := h.sendCommand("STRLEN mykey")
-	if response != "5" {
-		t.Errorf("Expected 5, got: %s", response)
-	}
-}
-
-func TestServer_STRLEN_NonExistent(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("STRLEN nonexistent")
-	if response != "0" {
-		t.Errorf("Expected 0, got: %s", response)
-	}
-}
-
-// Server Commands Tests
-
-func TestServer_CLEAR(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET key1 value1")
-	h.sendCommand("SET key2 value2")
-
-	response := h.sendCommand("CLEAR")
-	if response != "+OK" {
-		t.Errorf("CLEAR failed: %s", response)
-	}
-
-	// Verify cleared
-	response = h.sendCommand("KEYS *")
-	if response != "(empty list)" {
-		t.Errorf("Expected empty after CLEAR, got: %s", response)
-	}
-}
-
-func TestServer_INFO(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	h.sendCommand("SET key value")
-
-	response := h.sendCommand("INFO")
-	if !strings.HasPrefix(response, "+OK") {
-		t.Errorf("Expected +OK, got: %s", response)
-	}
-	if !strings.Contains(response, "keys=") {
-		t.Errorf("Expected keys info, got: %s", response)
-	}
-}
-
-func TestServer_STATS(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("STATS")
-	if !strings.HasPrefix(response, "+OK") {
-		t.Errorf("Expected +OK, got: %s", response)
-	}
-	if !strings.Contains(response, "wal_size=") {
-		t.Errorf("Expected wal_size, got: %s", response)
-	}
-}
-
-func TestServer_HEALTH(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// HEALTH returns multi-line JSON
-	responses := h.sendMultilineCommand("HEALTH")
-	fullResponse := strings.Join(responses, "\n")
-	if !strings.Contains(fullResponse, "healthy") {
-		t.Errorf("Expected healthy status, got: %s", fullResponse)
-	}
-}
-
-func TestServer_CONFIG_GET(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("CONFIG GET host")
-	if response != "localhost" {
-		t.Errorf("Expected localhost, got: %s", response)
-	}
-}
-
-func TestServer_CONFIG_InvalidParam(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("CONFIG GET invalid")
-	if !strings.HasPrefix(response, "-ERR") {
-		t.Errorf("Expected error for invalid param, got: %s", response)
-	}
-}
-
-func TestServer_QUIT(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("QUIT")
-	if response != "+OK goodbye" {
-		t.Errorf("Expected '+OK goodbye', got: %s", response)
-	}
-}
-
-func TestServer_SYNC(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("SYNC")
-	if response != "+OK" {
-		t.Errorf("SYNC failed: %s", response)
-	}
-}
-
-func TestServer_COMPACT(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// Add some data first
-	for i := 0; i < 10; i++ {
-		h.sendCommand(fmt.Sprintf("SET key%d value%d", i, i))
-	}
-
-	response := h.sendCommand("COMPACT")
-	if response != "+OK" {
-		t.Errorf("COMPACT failed: %s", response)
-	}
-}
-
-// Analytics Commands Tests
-
-func TestServer_ANALYZE(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// Generate some access
-	h.sendCommand("SET analytics_key value")
-	for i := 0; i < 10; i++ {
-		h.sendCommand("GET analytics_key")
-	}
-
-	response := h.sendCommand("ANALYZE analytics_key")
-	if !strings.HasPrefix(response, "+OK") {
-		t.Errorf("ANALYZE failed: %s", response)
-	}
-	if !strings.Contains(response, "reads=") {
-		t.Errorf("Expected reads info, got: %s", response)
-	}
-}
-
-func TestServer_HOTKEYS(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// Generate access patterns
-	for i := 0; i < 50; i++ {
-		h.sendCommand("SET hotkey value")
-		h.sendCommand("GET hotkey")
-	}
-
-	response := h.sendCommand("HOTKEYS 5")
-	if response == "-ERR analytics not enabled" {
-		t.Skip("Analytics not enabled")
-	}
-	if strings.Contains(response, "hotkey") || response == "(empty list)" {
-		// Success - either found hotkey or list is empty
-	} else if strings.HasPrefix(response, "-ERR") {
-		t.Errorf("HOTKEYS failed: %s", response)
-	}
-}
-
-// Error Cases Tests
-
-func TestServer_UnknownCommand(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	response := h.sendCommand("UNKNOWNCMD arg1 arg2")
-	if !strings.HasPrefix(response, "-ERR unknown command") {
-		t.Errorf("Expected unknown command error, got: %s", response)
-	}
-}
-
-func TestServer_EmptyCommand(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// Send empty line (should be skipped)
-	conn, _ := net.Dial("tcp", h.addr)
-	defer conn.Close()
-
-	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
-
-	_, _ = reader.ReadString('\n') // Welcome
-
-	// Send empty line then PING
-	fmt.Fprintf(writer, "\n")
-	fmt.Fprintf(writer, "PING\n")
-	writer.Flush()
-
-	response, _ := reader.ReadString('\n')
-	if strings.TrimSpace(response) != "+PONG" {
-		t.Errorf("Expected +PONG after empty line, got: %s", response)
-	}
-}
-
-func TestServer_CaseSensitivity(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	// Commands should be case-insensitive
-	response := h.sendCommand("ping")
-	if response != "+PONG" {
-		t.Errorf("Expected +PONG for lowercase ping, got: %s", response)
-	}
-
-	response = h.sendCommand("PING")
-	if response != "+PONG" {
-		t.Errorf("Expected +PONG for uppercase PING, got: %s", response)
-	}
-
-	response = h.sendCommand("PiNg")
-	if response != "+PONG" {
-		t.Errorf("Expected +PONG for mixed case PiNg, got: %s", response)
-	}
-}
-
-// Connection Tests
-
-func TestServer_MaxConnections(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	cfg := &config.Config{
-		Host:           "localhost",
-		Port:           0,
-		MaxConnections: 2, // Only allow 2 connections
-	}
-
-	eng, _ := engine.New(engine.Options{
-		WALPath:  tmpDir,
-		SyncMode: false,
-	})
-
-	server := NewServer(cfg, eng)
-	serve(t, server)
-
-	addr := server.Addr()
-
-	defer func() {
-		_ = server.Shutdown()
-		eng.Close()
-	}()
-
-	// Open 2 connections (should succeed)
-	conn1, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("First connection failed: %v", err)
-	}
-	defer conn1.Close()
-
-	conn2, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("Second connection failed: %v", err)
-	}
-	defer conn2.Close()
-
-	// Third connection should be rejected
-	conn3, err := net.Dial("tcp", addr)
-	if err != nil {
-		return // Connection refused is acceptable
-	}
-	defer conn3.Close()
-
-	reader := bufio.NewReader(conn3)
-	response, _ := reader.ReadString('\n')
-	if !strings.Contains(response, "connection limit") {
-		t.Logf("Third connection response: %s", response)
-	}
-}
-
-func TestServer_ConcurrentOperations(t *testing.T) {
-	h := setupTestHelper(t)
-	defer h.close()
-
-	var wg sync.WaitGroup
-	errors := make(chan error, 100)
-
-	// Run concurrent SET/GET operations
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := 0; j < 10; j++ {
-				key := fmt.Sprintf("concurrent_%d_%d", id, j)
-				value := fmt.Sprintf("value_%d_%d", id, j)
-
-				response := h.sendCommand(fmt.Sprintf("SET %s %s", key, value))
-				if response != "+OK" {
-					errors <- fmt.Errorf("SET failed for %s: %s", key, response)
-					return
+type (
+	list  = []any
+	about int64 // matches integers that differ by up to 2
+	step  struct {
+		command string
+		want    any
+	}
+)
+
+func TestCommands(t *testing.T) {
+	const wrongArgs = "ERR wrong number of arguments for '%s' command"
+	const overflow = resp.Error("ERR increment or decrement would overflow")
+	badExpiry := func(name string) resp.Error { return resp.Error("ERR invalid expire time in '" + name + "' command") }
+	inAnHour := time.Now().Add(time.Hour).Unix()
+	badArgs := func(name string) resp.Error { return resp.Error(fmt.Sprintf(wrongArgs, name)) }
+
+	tests := map[string][]step{
+		"strings": {
+			{"SET k v", "OK"}, {"GET k", "v"}, {"get k", "v"}, {"GeT k", "v"},
+			{"GET missing", nil},
+			{`SET k "two  words\r\n"`, "OK"}, {"GET k", "two  words\r\n"},
+			{`SET k ""`, "OK"}, {"GET k", ""},
+			{"SET k", badArgs("set")}, {"GET", badArgs("get")}, {"GET a b", badArgs("get")},
+			{"SET k unquoted words", errSyntax}, {"GET k", ""},
+			{"STRLEN missing", int64(0)}, {"APPEND s Hello", int64(5)}, {`APPEND s " World"`, int64(11)},
+			{"GET s", "Hello World"}, {"STRLEN s", int64(11)},
+		},
+		"counters": {
+			{"INCR n", int64(1)}, {"INCR n", int64(2)}, {"DECR n", int64(1)}, {"DECR m", int64(-1)},
+			{"INCRBY n 10", int64(11)}, {"DECRBY n 4", int64(7)}, {"INCRBY n -7", int64(0)}, {"INCRBY n 0", int64(0)},
+			{"INCRBY n x", errNotInteger}, {"INCRBY n 9223372036854775808", errNotInteger},
+			{"DECRBY n -9223372036854775808", errNotInteger}, {"INCRBY n", badArgs("incrby")},
+			{"SET text hello", "OK"}, {"INCR text", errNotInteger}, {"GET text", "hello"},
+			{"SET big 9223372036854775807", "OK"}, {"INCR big", overflow}, {"GET big", "9223372036854775807"},
+			{"DECRBY big 9223372036854775807", int64(0)}, {"INCRBY big -9223372036854775808", int64(math.MinInt64)},
+			{"DECR big", overflow}, {"INCRBY big 1", int64(math.MinInt64 + 1)},
+		},
+		"expiration": {
+			{"SETEX k 60 v", "OK"}, {"GET k", "v"}, {"TTL k", int64(60)},
+			{"PERSIST k", int64(1)}, {"TTL k", int64(-1)}, {"PERSIST k", int64(0)},
+			{"EXPIRE k 120", int64(1)}, {"TTL k", int64(120)},
+			{"EXPIRE missing 60", int64(0)}, {"TTL missing", int64(-2)}, {"PERSIST missing", int64(0)},
+			{"SET k v", "OK"}, {"TTL k", int64(-1)},
+			{"SETEX k x new", errNotInteger}, {"SETEX k 0 new", badExpiry("setex")}, {"PSETEX k -5 new", badExpiry("psetex")},
+			// These would overflow when converted to nanoseconds
+			{"SETEX k 9223372036854775807 new", badExpiry("setex")}, {"EXPIRE k 9300000000", badExpiry("expire")},
+			{"PEXPIREAT k 9223372036854775807", badExpiry("pexpireat")},
+			{"GET k", "v"}, {"TTL k", int64(-1)}, {"PTTL k", int64(-1)}, {"PTTL missing", int64(-2)},
+			{"PSETEX k 60400 v", "OK"}, {"TTL k", int64(60)},
+			{"PEXPIRE k 90000", int64(1)}, {"TTL k", int64(90)}, {fmt.Sprintf("EXPIREAT k %d", inAnHour), int64(1)}, {"TTL k", about(3600)},
+			// Not in the future: the key is deleted
+			{"EXPIRE k 0", int64(1)}, {"EXISTS k", int64(0)}, {"EXPIRE k 0", int64(0)},
+			{"SET k v", "OK"}, {"EXPIRE k -9223372036854775808", int64(1)}, {"EXISTS k", int64(0)},
+			{"SET k v", "OK"}, {"PEXPIREAT k 1000", int64(1)}, {"EXISTS k", int64(0)},
+		},
+		"SET options": {
+			{"SET k 1 XX", nil}, {"SET k 1 NX", "OK"}, {"SET k 2 nx", nil}, {"GET k", "1"}, {"SET k 2 xx", "OK"}, {"GET k", "2"},
+			{"SET k 3 GET", "2"}, {"SET k 4 NX GET", "3"}, {"GET k", "3"}, {"SET new 1 GET", nil}, {"GET new", "1"},
+			{"SET k 4 IFEQ x", nil}, {"SET k 4 IFEQ 3", "OK"}, {"SET k 5 IFNE 4", nil}, {"SET k 5 IFNE x", "OK"}, {"GET k", "5"},
+			{"SET none 1 IFEQ x", nil}, {"EXISTS none", int64(0)}, {"SET none 1 IFNE x", "OK"},
+			{"SET k v EX 100", "OK"}, {"TTL k", int64(100)}, {"SET k v IFEQ v PX 50000", "OK"}, {"TTL k", int64(50)},
+			{"SET k w KEEPTTL", "OK"}, {"TTL k", int64(50)}, {"SET k 1 NX EX 10", nil}, {"TTL k", int64(50)},
+			{fmt.Sprintf("SET k v EXAT %d", inAnHour), "OK"}, {"TTL k", about(3600)},
+			{fmt.Sprintf("SET k v PXAT %d000 XX GET", inAnHour), "v"}, {"TTL k", about(3600)},
+			{"SET k v", "OK"}, {"TTL k", int64(-1)}, {"SET k new KEEPTTL", "OK"}, {"TTL k", int64(-1)},
+			{"SET k v EXAT 1", "OK"}, {"GET k", nil}, {"SET k v", "OK"},
+			{"SET k x NX XX", errSyntax}, {"SET k x IFEQ v XX", errSyntax}, {"SET k x EX 10 PX 10", errSyntax}, {"SET k x EX 10 KEEPTTL", errSyntax},
+			{"SET k x EX", errSyntax}, {"SET k x IFEQ", errSyntax}, {"SET k x EX NX", errNotInteger}, {"SET k x EX 0", badExpiry("set")},
+			{"SET k x PX -1", badExpiry("set")}, {"SET k x EX 9223372036854775807", badExpiry("set")}, {"GET k", "v"},
+		},
+		"conditional": {
+			{"SETNX k 1", int64(1)}, {"SETNX k 2", int64(0)}, {"GET k", "1"},
+			{"DELEX k IFEQ 2", int64(0)}, {"DELEX k IFNE 1", int64(0)}, {"DELEX k ifeq 1", int64(1)}, {"DELEX k IFEQ 1", int64(0)},
+			{"DELEX k IFNE 1", int64(0)}, {"SET k 1", "OK"}, {"DELEX k", int64(1)}, {"DELEX k IFEQ", badArgs("delex")}, {"DELEX k WHERE 1", errSyntax},
+			{"SET k 1", "OK"}, {"GETDEL k", "1"}, {"GETDEL k", nil},
+		},
+		"many keys": {
+			{"MSET a 1 b 2 c 3", "OK"}, {"MGET a missing c", list{"1", nil, "3"}},
+			{"MSET a 1 b", badArgs("mset")}, {"MGET", badArgs("mget")},
+			{"EXISTS a", int64(1)}, {"EXISTS a b missing a", int64(3)},
+			{"DEL a missing", int64(1)}, {"GET a", nil}, {"DEL a", int64(0)}, {"MSET a 1 a 2", "OK"}, {"GET a", "2"}, {"DEL a a", int64(1)},
+			{"DELETE b", int64(1)}, {"SET b 1", "OK"}, {"MDEL b c", int64(2)},
+			{"SET a 1", "OK"}, {"UNLINK a", int64(1)}, {"DBSIZE", int64(0)},
+		},
+		"finding keys": {
+			{"KEYS *", list{}}, {"SCAN 0", list{"0", list{}}},
+			{"MSET user:1 a config:app b", "OK"}, {"KEYS user:*", list{"user:1"}},
+			{"SCAN 0 MATCH config:* COUNT 9223372036854775807", list{"0", list{"config:app"}}},
+			{"SCAN 0 count 100 match user:?", list{"0", list{"user:1"}}},
+			{"TYPE user:1", "string"}, {"TYPE missing", "none"}, {"DBSIZE", int64(2)},
+			{"SCAN -1", resp.Error("ERR invalid cursor")}, {"SCAN x", resp.Error("ERR invalid cursor")},
+			{"SCAN 0 COUNT 0", errSyntax}, {"SCAN 0 COUNT", errSyntax}, {"SCAN 0 WHERE x", errSyntax},
+			{"SCAN 9223372036854775807 COUNT 9223372036854775807", list{"0", list{}}},
+		},
+		"clear": {
+			{"SET a 1", "OK"}, {"CLEAR", "OK"}, {"DBSIZE", int64(0)},
+			{"SET a 1", "OK"}, {"FLUSHALL", "OK"}, {"DBSIZE", int64(0)},
+			{"SET a 1", "OK"}, {"FLUSHDB ASYNC", "OK"}, {"DBSIZE", int64(0)},
+			{"FLUSHDB nonsense", errSyntax},
+		},
+		"connection": {
+			{"PING", "PONG"}, {"ping", "PONG"}, {`PING "a b"`, "a b"}, {"ECHO hi", "hi"},
+			{"SELECT 0", "OK"}, {"SELECT 1", resp.Error("ERR DB index is out of range (kvlite only has database 0)")},
+			{"CLIENT GETNAME", nil}, {"CLIENT SETNAME worker-1", "OK"}, {"CLIENT GETNAME", "worker-1"},
+			{`CLIENT SETNAME "a b"`, resp.Error("ERR Client names cannot contain spaces, newlines or special characters.")},
+			{"CLIENT SETINFO LIB-NAME go-redis", "OK"},
+			{"HELLO 4", resp.Error("NOPROTO unsupported protocol version")},
+			{"HELLO 3 SETNAME", errSyntax}, {"GET missing", nil}, // still version 2
+			{"AUTH x", resp.Error("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")},
+			{"AUTH default x", "OK"}, {"AUTH other x", errWrongPass}, // as in Redis
+			{"COMMAND DOCS", list{}}, {"COMMAND COUNT", int64(len(commands))},
+		},
+		"server": {
+			{"FSYNC", "OK"}, {"COMPACT", "OK"},
+			{"CONFIG GET host", list{"host", "localhost"}},
+			{"CONFIG GET max_connections PORT", list{"max_connections", "0", "port", "0"}},
+			{"CONFIG GET save", list{"save", ""}}, {"CONFIG GET nonsense", list{}},
+			{"CONFIG SET port 1", resp.Error("ERR unknown subcommand or wrong number of arguments for 'SET' in 'config' command")},
+		},
+		"analytics": {
+			{"ANALYZE k", nil}, {"HOTKEYS", list{}}, {"ANOMALIES", list{}}, {"SUGGEST-TTL k", nil},
+			{"SET k v", "OK"}, {"GET k", "v"}, {"GET k", "v"},
+			{"HOTKEYS 5", list{list{"k", int64(2), int64(1)}}}, {"HOTKEYS 0", errNotInteger},
+		},
+		"unknown commands": {
+			{"NOPE a b", resp.Error("ERR unknown command 'NOPE'")},
+			{"averyveryverylongcommandname", resp.Error("ERR unknown command 'averyveryverylongcommandname'")},
+			{`"bad\r\n+OK"`, resp.Error("ERR unknown command 'bad  +OK'")},
+			{"PING", "PONG"},
+		},
+	}
+	for name, steps := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := setupTestHelper(t)
+			defer h.close()
+			c := h.connect()
+			c.t = t
+			defer c.Close()
+			for _, s := range steps {
+				got := c.do(s.command)
+				if want, ok := s.want.(about); ok {
+					if n, ok := got.(int64); ok && n >= int64(want)-2 && n <= int64(want)+2 {
+						continue
+					}
 				}
+				if !reflect.DeepEqual(got, s.want) {
+					t.Errorf("%s\n got %#v\nwant %#v", s.command, got, s.want)
+				}
+			}
+		})
+	}
+}
 
-				response = h.sendCommand(fmt.Sprintf("GET %s", key))
-				if response != value {
-					errors <- fmt.Errorf("GET failed for %s: expected %s, got %s", key, value, response)
+func TestCommands_RESP3(t *testing.T) {
+	h := setupTestHelper(t)
+	defer h.close()
+	c := h.connect()
+	defer c.Close()
+
+	// Commands sent together with HELLO already get replies in the new version
+	c.send("GET k\r\nHELLO 3\r\nGET k\r\nMGET k\r\nCONFIG GET port\r\nCOMMAND DOCS\r\nHELLO 2\r\nGET k\r\nQUIT\r\n")
+	got, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello := func(start string, proto int) string {
+		return fmt.Sprintf("%s\r\n$6\r\nserver\r\n$6\r\nkvlite\r\n$7\r\nversion\r\n$%d\r\n%s\r\n$5\r\nproto\r\n:%d\r\n$2\r\nid\r\n:1\r\n"+
+			"$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n", start, len(version.Version), version.Version, proto)
+	}
+	want := "$-1\r\n" + hello("%7", 3) + "_\r\n*1\r\n_\r\n%1\r\n$4\r\nport\r\n$1\r\n0\r\n%0\r\n" + hello("*14", 2) + "$-1\r\n+OK\r\n"
+	if string(got) != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
+func TestCommands_AnalyticsDisabled(t *testing.T) {
+	h := setupWithConfig(t, &config.Config{Host: "localhost"}, false)
+	defer h.close()
+	c := h.connect()
+	defer c.Close()
+	for _, command := range []string{"ANALYZE k", "HOTKEYS", "SUGGEST-TTL k", "ANOMALIES"} {
+		if got := c.do(command); got != errNoAnalytics {
+			t.Errorf("%s = %#v, want %q", command, got, errNoAnalytics)
+		}
+	}
+	if got, ok := c.do("STATS").(list); !ok || len(got) != 14 {
+		t.Errorf("STATS = %#v, want 7 fields", got)
+	}
+}
+
+func TestCommands_ServerInformation(t *testing.T) {
+	h := setupTestHelper(t)
+	defer h.close()
+	c := h.connect()
+	defer c.Close()
+	c.do("SET k v")
+	_, port, _ := net.SplitHostPort(h.addr)
+
+	info := c.do("INFO").(string)
+	for _, line := range []string{"# Server", "redis_version:6.0.0", "tcp_port:" + port, "loading:0",
+		"connected_clients:1", "wal_healthy:1", "db0:keys=1"} {
+		if !strings.Contains(info, line+"\r\n") {
+			t.Errorf("INFO has no line %q:\n%s", line, info)
+		}
+	}
+	if got := c.do("INFO keyspace"); got != "# Keyspace\r\ndb0:keys=1\r\n" {
+		t.Errorf("INFO keyspace = %q", got)
+	}
+
+	fields := map[any]any{}
+	for _, command := range []string{"STATS", "ANALYZE k", "HELLO 2"} {
+		reply := c.do(command).(list)
+		for i := 0; i < len(reply); i += 2 {
+			fields[reply[i]] = reply[i+1]
+		}
+	}
+	for name, want := range map[string]any{"keys": int64(1), "wal_entries": int64(1), "needs_compaction": int64(0),
+		"writes": int64(1), "server": "kvlite", "proto": int64(2)} {
+		if fields[name] != want {
+			t.Errorf("%s = %#v, want %#v", name, fields[name], want)
+		}
+	}
+	if got := c.do("HEALTH").(string); !strings.Contains(got, `"status":"healthy","keys":1,`) {
+		t.Errorf("HEALTH = %s", got)
+	}
+}
+
+func TestServer_HealthReportsAFailedLog(t *testing.T) {
+	h := setupTestHelper(t)
+	defer func() { _ = h.server.Shutdown() }()
+	c := h.connect()
+	defer c.Close()
+	h.engine.Close() // like a disk that stopped working
+
+	if got, ok := c.do("SET k v").(resp.Error); !ok {
+		t.Errorf("SET = %#v, want an error", got)
+	}
+	if got := c.do("GET k"); got != nil {
+		t.Errorf("GET = %#v; a write that failed is visible", got)
+	}
+	if got := c.do("HEALTH").(string); !strings.Contains(got, `"status":"degraded"`) {
+		t.Errorf("HEALTH = %s, want degraded", got)
+	}
+}
+
+func TestServer_ConcurrentClients(t *testing.T) {
+	h := setupTestHelper(t)
+	defer h.close()
+	var wg sync.WaitGroup
+	for id := range 10 {
+		c := h.connect()
+		wg.Go(func() {
+			defer c.Close()
+			for i := range 50 {
+				value := fmt.Sprintf("%d-%d", id, i)
+				c.send(fmt.Sprintf("SET key%d %s\r\nGET key%d\r\nINCR total\r\n", id, value, id))
+				set, _ := c.r.ReadReply()
+				got, _ := c.r.ReadReply()
+				if _, err := c.r.ReadReply(); err != nil || set != "OK" || got != value {
+					t.Errorf("SET = %v, GET = %v (%v), want %s", set, got, err, value)
 					return
 				}
 			}
-		}(i)
+		})
 	}
-
 	wg.Wait()
-	close(errors)
-
-	for err := range errors {
-		t.Error(err)
+	c := h.connect()
+	defer c.Close()
+	if got := c.do("GET total"); got != "500" {
+		t.Errorf("total = %v, want 500", got)
 	}
 }
 
-func TestServer_Addr(t *testing.T) {
-	h := setupTestHelper(t)
+func benchmarkServer(b *testing.B, pipeline int, args ...string) {
+	h := setupWithConfig(b, &config.Config{Host: "localhost"}, false)
 	defer h.close()
+	c := h.connect()
+	defer c.Close()
+	_ = c.SetDeadline(time.Time{})
+	c.do("SET bench value")
 
-	addr := h.server.Addr()
-	if addr == "" {
-		t.Error("Addr() should return non-empty address")
+	var batch []byte
+	for range pipeline {
+		batch = resp.AppendCommand(batch, args[0], args[1:]...)
 	}
-	if !strings.Contains(addr, ":") {
-		t.Errorf("Addr() should return host:port format, got: %s", addr)
-	}
-}
-
-// Benchmark Tests
-
-func BenchmarkServer_SET(b *testing.B) {
-	tmpDir := b.TempDir()
-	cfg := &config.Config{Host: "localhost", Port: 0}
-	eng, _ := engine.New(engine.Options{WALPath: tmpDir})
-	server := NewServer(cfg, eng)
-	serve(b, server)
-
-	addr := server.Addr()
-
-	defer func() {
-		_ = server.Shutdown()
-		eng.Close()
-	}()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		conn, _ := net.Dial("tcp", addr)
-		reader := bufio.NewReader(conn)
-		writer := bufio.NewWriter(conn)
-		_, _ = reader.ReadString('\n')
-
-		fmt.Fprintf(writer, "SET bench value\n")
-		_ = writer.Flush()
-		_, _ = reader.ReadString('\n')
-
-		conn.Close()
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		if i%pipeline != 0 {
+			continue // sent with the batch already
+		}
+		if _, err := c.Write(batch); err != nil {
+			b.Fatal(err)
+		}
+		for range pipeline {
+			if _, err := c.r.ReadReply(); err != nil {
+				b.Fatal(err)
+			}
+		}
 	}
 }
 
-func BenchmarkServer_GET(b *testing.B) {
-	tmpDir := b.TempDir()
-	cfg := &config.Config{Host: "localhost", Port: 0}
-	eng, _ := engine.New(engine.Options{WALPath: tmpDir})
-	server := NewServer(cfg, eng)
-	serve(b, server)
-
-	addr := server.Addr()
-
-	// Setup key
-	conn, _ := net.Dial("tcp", addr)
-	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
-	_, _ = reader.ReadString('\n')
-	fmt.Fprintf(writer, "SET bench value\n")
-	_ = writer.Flush()
-	_, _ = reader.ReadString('\n')
-	conn.Close()
-
-	defer func() {
-		_ = server.Shutdown()
-		eng.Close()
-	}()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		conn, _ := net.Dial("tcp", addr)
-		reader := bufio.NewReader(conn)
-		writer := bufio.NewWriter(conn)
-		_, _ = reader.ReadString('\n')
-
-		fmt.Fprintf(writer, "GET bench\n")
-		_ = writer.Flush()
-		_, _ = reader.ReadString('\n')
-
-		conn.Close()
-	}
-}
+func BenchmarkServer_SET(b *testing.B)          { benchmarkServer(b, 1, "SET", "bench", "value") }
+func BenchmarkServer_GET(b *testing.B)          { benchmarkServer(b, 1, "GET", "bench") }
+func BenchmarkServer_GETPipelined(b *testing.B) { benchmarkServer(b, 100, "GET", "bench") }

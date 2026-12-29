@@ -7,11 +7,13 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/lofoneh/kvlite/internal/config"
 	"github.com/lofoneh/kvlite/internal/engine"
+	"github.com/lofoneh/kvlite/internal/version"
 	"github.com/lofoneh/kvlite/pkg/api"
 )
 
@@ -19,6 +21,10 @@ var (
 	host             = flag.String("host", "", "Host to bind to (default: localhost)")
 	port             = flag.Int("port", 0, "Port to listen on (default: 6380)")
 	maxConnections   = flag.Int("max-connections", 0, "Maximum concurrent connections (0 = unlimited)")
+	passwordFile     = flag.String("password-file", "", "File with the password clients must send (or set KVLITE_PASSWORD)")
+	tlsCert          = flag.String("tls-cert", "", "Certificate file (PEM). Only accepts TLS connections if set.")
+	tlsKey           = flag.String("tls-key", "", "Private key file (PEM) for --tls-cert")
+	idleTimeout      = flag.Duration("idle-timeout", 0, "Close connections without traffic for this long (0 = never)")
 	walPath          = flag.String("wal-path", "./data", "Path for WAL files")
 	syncMode         = flag.Bool("sync-mode", false, "Sync to disk after every write (slower but safer)")
 	maxWALEntries    = flag.Int64("max-wal-entries", 10000, "Trigger compaction after this many entries")
@@ -26,19 +32,16 @@ var (
 	compactInterval  = flag.Duration("compact-interval", 1*time.Minute, "How often to check for compaction")
 	ttlCheckInterval = flag.Duration("ttl-check-interval", 1*time.Second, "How often to check for expired keys")
 	enableAnalytics  = flag.Bool("enable-analytics", true, "Enable AI-powered analytics and smart scheduling")
-	version          = flag.Bool("version", false, "Print version and exit")
+	showVersion      = flag.Bool("version", false, "Print version and exit")
 )
 
-const (
-	appVersion = "0.6.0"
-	appName    = "kvlite"
-)
+const appName = "kvlite"
 
 func main() {
 	flag.Parse()
 
-	if *version {
-		fmt.Printf("%s version %s\n", appName, appVersion)
+	if *showVersion {
+		fmt.Printf("%s version %s\n", appName, version.Version)
 		os.Exit(0)
 	}
 
@@ -55,6 +58,19 @@ func main() {
 	if *maxConnections != 0 {
 		cfg.MaxConnections = *maxConnections
 	}
+	if *passwordFile != "" {
+		password, err := os.ReadFile(*passwordFile)
+		if err != nil {
+			log.Fatalf("Configuration error: %v", err)
+		}
+		if cfg.Password = strings.TrimRight(string(password), "\r\n"); cfg.Password == "" {
+			log.Fatalf("Configuration error: %s is empty", *passwordFile)
+		}
+	}
+	if *tlsCert != "" || *tlsKey != "" {
+		cfg.TLSCert, cfg.TLSKey = *tlsCert, *tlsKey
+	}
+	cfg.IdleTimeout = *idleTimeout
 
 	// Validate configuration
 	if err := cfg.Validate(); err != nil {
@@ -118,7 +134,7 @@ func printBanner(cfg *config.Config) {
 ║   Fast In-Memory Key-Value Store      ║
 ╚═══════════════════════════════════════╝
 `
-	fmt.Printf(banner, appVersion)
+	fmt.Printf(banner, version.Version)
 	fmt.Printf("Configuration:\n")
 	fmt.Printf("  Address:         %s\n", cfg.Address())
 	fmt.Printf("  Max Connections: ")

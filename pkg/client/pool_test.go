@@ -19,13 +19,12 @@ type testServer struct {
 }
 
 func setupTestServer(t *testing.T) *testServer {
-	tmpDir := t.TempDir()
+	return setupWithConfig(t, &config.Config{Host: "localhost"}) // Random port
+}
 
-	cfg := &config.Config{
-		Host:           "localhost",
-		Port:           0, // Random port
-		MaxConnections: 0,
-	}
+func setupWithConfig(t *testing.T, cfg *config.Config) *testServer {
+	t.Helper()
+	tmpDir := t.TempDir()
 
 	eng, err := engine.New(engine.Options{
 		WALPath:         tmpDir,
@@ -79,11 +78,11 @@ func TestNewPool_Defaults(t *testing.T) {
 	}
 	defer pool.Close()
 
-	if pool.maxIdle != 5 {
-		t.Errorf("Expected default maxIdle 5, got %d", pool.maxIdle)
+	if pool.opts.MaxIdle != 5 {
+		t.Errorf("Expected default maxIdle 5, got %d", pool.opts.MaxIdle)
 	}
-	if pool.idleTimeout != 5*time.Minute {
-		t.Errorf("Expected default idleTimeout 5m, got %v", pool.idleTimeout)
+	if pool.opts.IdleTimeout != 5*time.Minute {
+		t.Errorf("Expected default idleTimeout 5m, got %v", pool.opts.IdleTimeout)
 	}
 }
 
@@ -99,11 +98,11 @@ func TestNewPool_CustomOptions(t *testing.T) {
 	}
 	defer pool.Close()
 
-	if pool.maxIdle != 10 {
-		t.Errorf("Expected maxIdle 10, got %d", pool.maxIdle)
+	if pool.opts.MaxIdle != 10 {
+		t.Errorf("Expected maxIdle 10, got %d", pool.opts.MaxIdle)
 	}
-	if pool.maxActive != 20 {
-		t.Errorf("Expected maxActive 20, got %d", pool.maxActive)
+	if pool.opts.MaxActive != 20 {
+		t.Errorf("Expected maxActive 20, got %d", pool.opts.MaxActive)
 	}
 }
 
@@ -131,8 +130,8 @@ func TestPool_GetAndPut(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Do failed: %v", err)
 	}
-	if response != "+PONG" {
-		t.Errorf("Expected +PONG, got %s", response)
+	if response != "PONG" {
+		t.Errorf("Expected PONG, got %v", response)
 	}
 
 	// Return to pool
@@ -266,11 +265,9 @@ func TestPool_ConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 	errors := make(chan error, 100)
 
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 10; j++ {
+	for range 10 {
+		wg.Go(func() {
+			for range 10 {
 				conn, err := pool.Get()
 				if err != nil {
 					errors <- err
@@ -282,7 +279,7 @@ func TestPool_ConcurrentAccess(t *testing.T) {
 				}
 				conn.Close()
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -311,8 +308,8 @@ func TestConnection_Do(t *testing.T) {
 		args     []string
 		expected string
 	}{
-		{"PING", nil, "+PONG"},
-		{"SET", []string{"test", "value"}, "+OK"},
+		{"PING", nil, "PONG"},
+		{"SET", []string{"test", "value"}, "OK"},
 		{"GET", []string{"test"}, "value"},
 	}
 
@@ -323,7 +320,7 @@ func TestConnection_Do(t *testing.T) {
 			continue
 		}
 		if response != tc.expected {
-			t.Errorf("Do(%s) = %s, expected %s", tc.cmd, response, tc.expected)
+			t.Errorf("Do(%s) = %v, expected %s", tc.cmd, response, tc.expected)
 		}
 	}
 }
@@ -452,8 +449,8 @@ func TestClient_MGet(t *testing.T) {
 		t.Errorf("MGet failed: %v", err)
 	}
 
-	if len(values) != 2 || values[0] != "value1" || values[1] != "value2" {
-		t.Errorf("MGet = %q, want [value1 value2]", values)
+	if len(values) != 2 || values["mg1"] != "value1" || values["mg2"] != "value2" {
+		t.Errorf("MGet = %q, want value1 and value2", values)
 	}
 }
 
@@ -486,11 +483,11 @@ func TestClient_ConcurrentOperations(t *testing.T) {
 	var wg sync.WaitGroup
 	errors := make(chan error, 100)
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				key := "concurrent_" + string(rune('a'+id)) + "_" + string(rune('0'+j))
 				value := "value_" + key
 

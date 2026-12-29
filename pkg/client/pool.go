@@ -1,57 +1,52 @@
-// pkg/client/pool.go
+// Package client is a Go client for kvlite. It speaks the Redis protocol, so
+// other Redis clients work with kvlite too.
 package client
 
 import (
-	"bufio"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
-	"strings"
+	"os"
 	"sync"
 	"time"
-	"unicode"
+
+	"github.com/lofoneh/kvlite/internal/resp"
 )
 
 var (
 	ErrPoolClosed = errors.New("connection pool is closed")
-	ErrTimeout    = errors.New("operation timeout")
 
-	// ErrInvalidArgument is returned, before anything is sent, for arguments
-	// the line-based protocol can't represent. Sending them would make the
-	// server run a different command than the one asked for.
-	ErrInvalidArgument = errors.New("invalid argument")
+	// ErrTimeout is returned if a command takes longer than PoolOptions.Timeout.
+	// The server may still have run it.
+	ErrTimeout = errors.New("operation timeout")
+
+	// ErrNotFound is returned by Get and Delete if the key doesn't exist
+	ErrNotFound = errors.New("key not found")
 )
 
-// checkWord returns an error unless s would reach the server as exactly one
-// argument, which keys and MSET values must.
-func checkWord(what, s string) error {
-	if s == "" {
-		return fmt.Errorf("%w: %s is empty", ErrInvalidArgument, what)
-	}
-	if strings.IndexFunc(s, unicode.IsSpace) >= 0 {
-		return fmt.Errorf("%w: %s %q contains whitespace", ErrInvalidArgument, what, s)
-	}
-	return nil
-}
+// Error is an error reply from the server, such as "ERR syntax error"
+type Error = resp.Error
 
-// Connection wraps a net.Conn with read/write helpers
+// Connection is a connection to the server. Return it to its pool with Close.
 type Connection struct {
 	conn   net.Conn
-	reader *bufio.Reader
-	writer *bufio.Writer
+	reader *resp.Reader
+	buf    []byte // reused to encode commands
 	pool   *Pool
+
+	returnedAt time.Time // when it became idle
+	closed     bool
 }
 
 // Pool manages a pool of connections to kvlite
 type Pool struct {
-	mu          sync.Mutex
-	addr        string
-	maxIdle     int
-	maxActive   int
-	idleTimeout time.Duration
-	conns       chan *Connection
-	active      int
-	closed      bool
+	opts PoolOptions
+
+	mu     sync.Mutex
+	conns  chan *Connection
+	active int
+	closed bool
 }
 
 // PoolOptions configures the connection pool
@@ -59,7 +54,11 @@ type PoolOptions struct {
 	Addr        string        // Server address (host:port)
 	MaxIdle     int           // Max idle connections
 	MaxActive   int           // Max active connections (0 = unlimited)
-	IdleTimeout time.Duration // Idle connection timeout
+	IdleTimeout time.Duration // Idle connections older than this are replaced (default: 5 minutes)
+
+	Password string        // Password of the server, if it has one
+	TLS      *tls.Config   // Connect with TLS; use &tls.Config{} for the defaults
+	Timeout  time.Duration // How long a command may take before it fails with ErrTimeout (0 = no limit)
 }
 
 // NewPool creates a new connection pool
@@ -76,48 +75,38 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 		opts.IdleTimeout = 5 * time.Minute
 	}
 
-	return &Pool{
-		addr:        opts.Addr,
-		maxIdle:     opts.MaxIdle,
-		maxActive:   opts.MaxActive,
-		idleTimeout: opts.IdleTimeout,
-		conns:       make(chan *Connection, opts.MaxIdle),
-		active:      0,
-		closed:      false,
-	}, nil
+	return &Pool{opts: opts, conns: make(chan *Connection, opts.MaxIdle)}, nil
 }
 
 // Get retrieves a connection from the pool.
 //
-// dial() is invoked without holding p.mu so a slow TCP connect doesn't block
-// every other Get/Put/Stats caller. The active-count slot is reserved before
-// releasing the mutex (and refunded on dial failure) so concurrent dialers
-// still respect maxActive.
+// Connections are checked and opened without holding p.mu, so that this doesn't
+// hold up other callers. They count as active in the meantime, so concurrent
+// calls still respect MaxActive.
 func (p *Pool) Get() (*Connection, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, ErrPoolClosed
 	}
-
-	// Try to get an idle connection
+	var idle *Connection
 	select {
-	case conn := <-p.conns:
-		if conn.isAlive() {
-			p.mu.Unlock()
-			return conn, nil
-		}
-		conn.close()
-		p.active--
+	case idle = <-p.conns:
 	default:
+		if p.opts.MaxActive > 0 && p.active >= p.opts.MaxActive {
+			p.mu.Unlock()
+			return nil, errors.New("connection pool exhausted")
+		}
+		p.active++
 	}
-
-	if p.maxActive > 0 && p.active >= p.maxActive {
-		p.mu.Unlock()
-		return nil, errors.New("connection pool exhausted")
-	}
-	p.active++ // reserve the slot before releasing the lock
 	p.mu.Unlock()
+
+	if idle != nil {
+		if idle.usable() {
+			return idle, nil
+		}
+		idle.close() // the new connection takes its place
+	}
 
 	conn, err := p.dial()
 	if err != nil {
@@ -142,8 +131,13 @@ func (p *Pool) Put(conn *Connection) {
 		conn.close()
 		return
 	}
+	if conn.closed { // after an error
+		p.active--
+		return
+	}
 
 	// Try to return to pool
+	conn.returnedAt = time.Now()
 	select {
 	case p.conns <- conn:
 		// Successfully returned to pool
@@ -154,28 +148,32 @@ func (p *Pool) Put(conn *Connection) {
 	}
 }
 
-// dial creates a new connection
+// connectTimeout limits how long it takes to connect, set up TLS and log in
+const connectTimeout = 5 * time.Second
+
+// dial creates a new connection and logs in
 func (p *Pool) dial() (*Connection, error) {
-	netConn, err := net.DialTimeout("tcp", p.addr, 5*time.Second)
+	deadline := time.Now().Add(connectTimeout)
+	dialer := &net.Dialer{Deadline: deadline}
+	var netConn net.Conn
+	var err error
+	if p.opts.TLS != nil {
+		netConn, err = tls.DialWithDialer(dialer, "tcp", p.opts.Addr, p.opts.TLS)
+	} else {
+		netConn, err = dialer.Dial("tcp", p.opts.Addr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect: %w", err)
 	}
 
-	reader := bufio.NewReader(netConn)
-	writer := bufio.NewWriter(netConn)
-
-	// Read welcome message
-	if _, err := reader.ReadString('\n'); err != nil {
-		netConn.Close()
-		return nil, fmt.Errorf("failed to read welcome: %w", err)
+	conn := &Connection{conn: netConn, reader: resp.NewReader(netConn), pool: p}
+	if p.opts.Password != "" {
+		if _, err := conn.do(deadline, "AUTH", p.opts.Password); err != nil {
+			conn.close()
+			return nil, fmt.Errorf("failed to log in: %w", err)
+		}
 	}
-
-	return &Connection{
-		conn:   netConn,
-		reader: reader,
-		writer: writer,
-		pool:   p,
-	}, nil
+	return conn, nil
 }
 
 // Close closes all connections in the pool
@@ -211,53 +209,54 @@ func (p *Pool) Stats() map[string]int {
 
 // Connection methods
 
-// Do executes a command and returns the first line of the response.
+// maxRetainedBuffer limits the memory kept after sending a large command
+const maxRetainedBuffer = 64 << 10
+
+// Do runs a command and returns its reply:
 //
-// Commands with multi-line replies (KEYS, SCAN, MGET, HOTKEYS, ANOMALIES,
-// HEALTH) leave the other lines unread. The pool won't reuse a connection in
-// that state, but don't send further commands on it yourself.
-func (c *Connection) Do(cmd string, args ...string) (string, error) {
-	lines, err := c.do(1, cmd, args...)
-	if err != nil {
-		return "", err
+//	status or value   string
+//	integer           int64
+//	missing value     nil
+//	list              []any of these
+//
+// Arguments can contain any bytes. If the server replies with an error, Do
+// returns it as an Error, and the connection can still be used.
+func (c *Connection) Do(cmd string, args ...string) (any, error) {
+	var deadline time.Time // none
+	if c.pool.opts.Timeout > 0 {
+		deadline = time.Now().Add(c.pool.opts.Timeout)
 	}
-	return lines[0], nil
+	return c.do(deadline, cmd, args...)
 }
 
-// do executes a command whose reply is exactly n lines long
-func (c *Connection) do(n int, cmd string, args ...string) ([]string, error) {
-	// Build command
-	fullCmd := cmd
-	if len(args) > 0 {
-		fullCmd += " " + strings.Join(args, " ")
+func (c *Connection) do(deadline time.Time, cmd string, args ...string) (any, error) {
+	_ = c.conn.SetDeadline(deadline)
+	buf := resp.AppendCommand(c.buf[:0], cmd, args...)
+	if cap(buf) <= maxRetainedBuffer {
+		c.buf = buf
 	}
-	if strings.ContainsAny(fullCmd, "\r\n") {
-		return nil, fmt.Errorf("%w: %s arguments can't contain line breaks", ErrInvalidArgument, cmd)
+	if _, err := c.conn.Write(buf); err != nil {
+		return nil, c.broken(err)
 	}
 
-	// Send command
-	if _, err := c.writer.WriteString(fullCmd + "\n"); err != nil {
-		c.close()
+	reply, err := c.reader.ReadReply()
+	if err != nil {
+		return nil, c.broken(err)
+	}
+	if err, ok := reply.(Error); ok {
 		return nil, err
 	}
+	return reply, nil
+}
 
-	if err := c.writer.Flush(); err != nil {
-		c.close()
-		return nil, err
+// broken closes the connection after an error, because a reply that arrives
+// later would be taken for the reply to the next command.
+func (c *Connection) broken(err error) error {
+	c.close()
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return ErrTimeout
 	}
-
-	// Read response
-	lines := make([]string, n)
-	for i := range lines {
-		line, err := c.reader.ReadString('\n')
-		if err != nil {
-			c.close()
-			return nil, err
-		}
-		lines[i] = strings.TrimSpace(line)
-	}
-
-	return lines, nil
+	return err
 }
 
 // Close returns the connection to the pool
@@ -267,35 +266,36 @@ func (c *Connection) Close() {
 
 // close actually closes the underlying connection
 func (c *Connection) close() {
-	if c.conn != nil {
-		c.conn.Close()
-	}
+	c.closed = true
+	c.conn.Close()
 }
 
-// isAlive returns true if the connection still appears usable.
-// Uses an immediate-deadline read so no 100ms (or any) wait is incurred on
-// healthy idle connections: a timeout error means "no data buffered, alive";
-// EOF/RST or unexpected bytes mean dead.
-func (c *Connection) isAlive() bool {
-	if c.conn == nil {
+const (
+	// checkAfter is how long a connection has to be idle before it is checked.
+	// Busy connections skip the check, which takes about as long as checkTime.
+	checkAfter = time.Second
+	checkTime  = time.Millisecond
+)
+
+// usable reports whether an idle connection can be used again. The server may
+// have closed it in the meantime.
+func (c *Connection) usable() bool {
+	idle := time.Since(c.returnedAt)
+	if idle >= c.pool.opts.IdleTimeout {
 		return false
 	}
-
 	// Leftovers of an earlier reply would be returned to the next command
 	if c.reader.Buffered() > 0 {
 		return false
 	}
-
-	_ = c.conn.SetReadDeadline(time.Now())
-	defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
-
-	buf := make([]byte, 1)
-	_, err := c.conn.Read(buf)
-
-	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+	if idle < checkAfter {
 		return true
 	}
-	return false
+	// There is nothing to read, so anything but a timeout means that it's
+	// closed. The deadline can't be right now, or Read wouldn't even try.
+	_ = c.conn.SetReadDeadline(time.Now().Add(checkTime))
+	_, err := c.conn.Read(make([]byte, 1))
+	return errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // Client provides a high-level API using the connection pool
@@ -305,11 +305,21 @@ type Client struct {
 
 // NewClient creates a new kvlite client
 func NewClient(addr string) (*Client, error) {
-	pool, err := NewPool(PoolOptions{
-		Addr:      addr,
-		MaxIdle:   10,
-		MaxActive: 50,
-	})
+	return NewClientWithOptions(PoolOptions{Addr: addr})
+}
+
+// NewClientWithOptions creates a client for a server that needs a password or
+// TLS, or with different limits. Unlike a Pool, it keeps up to 10 idle
+// connections and opens up to 50 by default. A negative MaxActive means
+// unlimited.
+func NewClientWithOptions(opts PoolOptions) (*Client, error) {
+	if opts.MaxIdle == 0 {
+		opts.MaxIdle = 10
+	}
+	if opts.MaxActive == 0 {
+		opts.MaxActive = 50
+	}
+	pool, err := NewPool(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -317,132 +327,88 @@ func NewClient(addr string) (*Client, error) {
 	return &Client{pool: pool}, nil
 }
 
-// Set stores a key-value pair.
-// The value can't contain line breaks, and runs of spaces in it are collapsed.
-func (c *Client) Set(key, value string) error {
-	if err := checkWord("key", key); err != nil {
-		return err
-	}
-
-	conn, err := c.pool.Get()
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	response, err := conn.Do("SET", key, value)
-	if err != nil {
-		return err
-	}
-
-	if response != "+OK" {
-		return fmt.Errorf("SET failed: %s", response)
-	}
-
-	return nil
-}
-
-// Get retrieves a value by key
-func (c *Client) Get(key string) (string, error) {
-	if err := checkWord("key", key); err != nil {
-		return "", err
-	}
-
-	conn, err := c.pool.Get()
-	if err != nil {
-		return "", err
-	}
-	defer conn.Close()
-
-	response, err := conn.Do("GET", key)
-	if err != nil {
-		return "", err
-	}
-
-	if strings.HasPrefix(response, "-ERR") {
-		return "", errors.New(response)
-	}
-
-	return response, nil
-}
-
-// Delete removes a key
-func (c *Client) Delete(key string) error {
-	if err := checkWord("key", key); err != nil {
-		return err
-	}
-
-	conn, err := c.pool.Get()
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	response, err := conn.Do("DELETE", key)
-	if err != nil {
-		return err
-	}
-
-	if strings.HasPrefix(response, "-ERR") {
-		return errors.New(response)
-	}
-
-	return nil
-}
-
-// MSet sets multiple key-value pairs.
-// Unlike with Set, values can't contain spaces: MSET separates its arguments
-// with them.
-func (c *Client) MSet(pairs map[string]string) error {
-	args := make([]string, 0, len(pairs)*2)
-	for k, v := range pairs {
-		if err := checkWord("key", k); err != nil {
-			return err
-		}
-		if err := checkWord("value", v); err != nil {
-			return err
-		}
-		args = append(args, k, v)
-	}
-
-	conn, err := c.pool.Get()
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	response, err := conn.Do("MSET", args...)
-	if err != nil {
-		return err
-	}
-
-	if response != "+OK" {
-		return fmt.Errorf("MSET failed: %s", response)
-	}
-
-	return nil
-}
-
-// MGet retrieves multiple values, in the same order as keys.
-// Missing keys are returned as "(nil)".
-func (c *Client) MGet(keys []string) ([]string, error) {
-	if len(keys) == 0 {
-		return []string{}, nil
-	}
-	for _, key := range keys {
-		if err := checkWord("key", key); err != nil {
-			return nil, err
-		}
-	}
-
+// Do runs any command. See Connection.Do for the types of replies.
+func (c *Client) Do(cmd string, args ...string) (any, error) {
 	conn, err := c.pool.Get()
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
+	return conn.Do(cmd, args...)
+}
 
-	// The server replies with one line per key
-	return conn.do(len(keys), "MGET", keys...)
+// Set stores a value. Keys and values can contain any bytes.
+func (c *Client) Set(key, value string) error {
+	_, err := c.Do("SET", key, value)
+	return err
+}
+
+// Get returns the value of a key, or ErrNotFound
+func (c *Client) Get(key string) (string, error) {
+	reply, err := c.Do("GET", key)
+	if err != nil {
+		return "", err
+	}
+	if reply == nil {
+		return "", ErrNotFound
+	}
+	value, ok := reply.(string)
+	if !ok {
+		return "", unexpected("GET", reply)
+	}
+	return value, nil
+}
+
+// Delete removes a key. It returns ErrNotFound if the key doesn't exist.
+func (c *Client) Delete(key string) error {
+	reply, err := c.Do("DEL", key)
+	if err != nil {
+		return err
+	}
+	if reply == int64(0) {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// MSet stores multiple values
+func (c *Client) MSet(pairs map[string]string) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+	args := make([]string, 0, len(pairs)*2)
+	for k, v := range pairs {
+		args = append(args, k, v)
+	}
+	_, err := c.Do("MSET", args...)
+	return err
+}
+
+// MGet returns the values of multiple keys. Keys that don't exist are not in
+// the result.
+func (c *Client) MGet(keys []string) (map[string]string, error) {
+	found := make(map[string]string, len(keys))
+	if len(keys) == 0 {
+		return found, nil
+	}
+	reply, err := c.Do("MGET", keys...)
+	if err != nil {
+		return nil, err
+	}
+	values, ok := reply.([]any)
+	if !ok || len(values) != len(keys) {
+		return nil, unexpected("MGET", reply)
+	}
+	for i, v := range values {
+		if value, ok := v.(string); ok {
+			found[keys[i]] = value
+		}
+	}
+	return found, nil
+}
+
+func unexpected(cmd string, reply any) error {
+	return fmt.Errorf("unexpected reply to %s: %T", cmd, reply)
 }
 
 // Close closes the client and its connection pool

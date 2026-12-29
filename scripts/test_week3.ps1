@@ -5,24 +5,40 @@ Write-Host "Week 3 Compaction Tests"
 Write-Host "================================"
 Write-Host ""
 
+# Read one reply: a status or value, a number, $null, or a list of these
+function Read-Reply {
+    param($reader)
+    $line = $reader.ReadLine()
+    $rest = $line.Substring(1)
+    switch ($line[0]) {
+        '$' {
+            if ($rest -eq "-1") { return $null }
+            $buffer = New-Object char[] ([int]$rest)
+            [void]$reader.ReadBlock($buffer, 0, $buffer.Length)
+            [void]$reader.ReadLine()
+            return -join $buffer
+        }
+        '*' { return @(for ($i = 0; $i -lt [int]$rest; $i++) { Read-Reply $reader }) }
+        '-' { return "(error) $rest" }
+        default { return $rest }
+    }
+}
+
 # Function to send command
 function Send-Command {
     param($cmd)
     try {
-        $tcp = New-Object System.Net.Sockets.TcpClient('localhost', 6380)
+        $tcp = New-Object System.Net.Sockets.TcpClient('127.0.0.1', 6380)
         $stream = $tcp.GetStream()
         $writer = New-Object System.IO.StreamWriter($stream)
         $reader = New-Object System.IO.StreamReader($stream)
-        
-        # Read welcome
-        [void]$reader.ReadLine()
         
         # Send command
         $writer.WriteLine($cmd)
         $writer.Flush()
         
         # Read response
-        $response = $reader.ReadLine()
+        $response = Read-Reply $reader
         $tcp.Close()
         
         return $response
@@ -40,7 +56,7 @@ Write-Host "Writing 15 entries (threshold is 10)..."
 
 for ($i=1; $i -le 15; $i++) {
     $response = Send-Command "SET key$i value$i"
-    if ($response -eq "+OK") {
+    if ($response -eq "OK") {
         Write-Host "  ✓ SET key$i" -ForegroundColor Green
     } else {
         Write-Host "  ✗ SET key$i failed: $response" -ForegroundColor Red
@@ -71,7 +87,7 @@ Write-Host "Triggering manual compaction..."
 $response = Send-Command "COMPACT"
 Write-Host "Response: $response" -ForegroundColor Yellow
 
-if ($response -eq "+OK") {
+if ($response -eq "OK") {
     Write-Host "✓ Compaction succeeded!" -ForegroundColor Green
 } else {
     Write-Host "✗ Compaction failed!" -ForegroundColor Red
@@ -86,21 +102,17 @@ Write-Host ""
 Write-Host "Test 3: Check Files" -ForegroundColor Cyan
 Write-Host "-------------------"
 
-if (Test-Path ".\data\kvlite.snapshot") {
-    $size = (Get-Item ".\data\kvlite.snapshot").Length
+if (Test-Path ".\data\kvlite.snap") {
+    $size = (Get-Item ".\data\kvlite.snap").Length
     Write-Host "✓ Snapshot exists: $size bytes" -ForegroundColor Green
-    
-    Write-Host ""
-    Write-Host "Snapshot preview:"
-    Get-Content ".\data\kvlite.snapshot" | Select-Object -First 10
 } else {
     Write-Host "✗ Snapshot not found!" -ForegroundColor Red
 }
 
 Write-Host ""
 
-if (Test-Path ".\data\kvlite.wal") {
-    $size = (Get-Item ".\data\kvlite.wal").Length
+if (Test-Path ".\data\kvlite-*.wal") {
+    $size = (Get-Item ".\data\kvlite-*.wal" | Measure-Object Length -Sum).Sum
     Write-Host "✓ WAL exists: $size bytes" -ForegroundColor Green
 } else {
     Write-Host "✗ WAL not found!" -ForegroundColor Red

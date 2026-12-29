@@ -18,7 +18,7 @@ check_server() {
     if command -v powershell &> /dev/null; then
         if ! powershell -Command "
             try {
-                \$tcp = New-Object System.Net.Sockets.TcpClient('localhost', 6380);
+                \$tcp = New-Object System.Net.Sockets.TcpClient('127.0.0.1', 6380);
                 \$tcp.Close();
                 exit 0;
             } catch {
@@ -76,13 +76,10 @@ run_network_test() {
             
             for (\$i=1; \$i -le 100; \$i++) {
                 try {
-                    \$tcp = New-Object System.Net.Sockets.TcpClient('localhost', 6380)
+                    \$tcp = New-Object System.Net.Sockets.TcpClient('127.0.0.1', 6380)
                     \$stream = \$tcp.GetStream()
                     \$writer = New-Object System.IO.StreamWriter(\$stream)
                     \$reader = New-Object System.IO.StreamReader(\$stream)
-                    
-                    # Read welcome
-                    [void]\$reader.ReadLine()
                     
                     # PING test
                     \$writer.WriteLine('PING')

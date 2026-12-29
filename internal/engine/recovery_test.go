@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lofoneh/kvlite/internal/record"
 )
 
 func openEngine(t *testing.T, dir string) *Engine {
@@ -56,11 +58,15 @@ func TestEngine_RestartsAfterTornWrite(t *testing.T) {
 	_ = e.Set("safe", "yes")
 	e.Close()
 
-	f, err := os.OpenFile(filepath.Join(dir, "kvlite.wal"), os.O_APPEND|os.O_WRONLY, 0644)
+	frame, err := record.AppendFrame(nil, record.Op{Kind: record.Set, Key: "half", Value: "written"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = f.WriteString("1700000000000000000|SET|half")
+	f, err := os.OpenFile(filepath.Join(dir, "kvlite-0000000001.wal"), os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.Write(frame[:len(frame)/2])
 	f.Close()
 
 	e = openEngine(t, dir)
@@ -168,7 +174,7 @@ func TestEngine_AnalyticsMemoryIsBoundedByLiveKeys(t *testing.T) {
 	}
 	defer e.Close()
 
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		e.Get(fmt.Sprintf("missing:%d", i))
 	}
 	if n := trackedKeys(e); n != 0 {
@@ -185,7 +191,7 @@ func TestEngine_AnalyticsMemoryIsBoundedByLiveKeys(t *testing.T) {
 	}
 
 	_ = e.Set("live", "v")
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		_ = e.SetWithTTL(fmt.Sprintf("window:%d", i), "v", time.Millisecond)
 	}
 	time.Sleep(30 * time.Millisecond)

@@ -2,6 +2,7 @@
 package analytics
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -95,7 +96,7 @@ func TestCircularBuffer(t *testing.T) {
 	tracker := NewTracker(5) // Small buffer
 
 	// Record more accesses than buffer size
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		tracker.RecordRead("key1")
 	}
 
@@ -109,13 +110,13 @@ func TestGetHotKeys(t *testing.T) {
 	tracker := NewTracker(10)
 
 	// Create keys with different access counts
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		tracker.RecordRead("hot")
 	}
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		tracker.RecordRead("warm")
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		tracker.RecordRead("cold")
 	}
 
@@ -190,7 +191,7 @@ func TestGetReadWriteRatio(t *testing.T) {
 	}
 
 	// Test key with only reads
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		tracker.RecordRead("reads_only")
 	}
 	ratio, reads, writes = tracker.GetReadWriteRatio("reads_only")
@@ -199,10 +200,10 @@ func TestGetReadWriteRatio(t *testing.T) {
 	}
 
 	// Test key with reads and writes
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		tracker.RecordRead("mixed")
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		tracker.RecordWrite("mixed")
 	}
 	ratio, reads, writes = tracker.GetReadWriteRatio("mixed")
@@ -222,7 +223,7 @@ func TestSuggestTTL(t *testing.T) {
 
 	// Test key with high access rate (should suggest long TTL)
 	// Many accesses in a short time = high rate
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		tracker.RecordRead("high_access")
 	}
 	ttl = tracker.SuggestTTL("high_access")
@@ -235,13 +236,7 @@ func TestSuggestTTL(t *testing.T) {
 	tracker.RecordRead("any_key")
 	ttl = tracker.SuggestTTL("any_key")
 	validTTLs := []time.Duration{10 * time.Minute, 1 * time.Hour, 24 * time.Hour}
-	found := false
-	for _, valid := range validTTLs {
-		if ttl == valid {
-			found = true
-			break
-		}
-	}
+	found := slices.Contains(validTTLs, ttl)
 	if !found {
 		t.Errorf("Expected TTL to be one of %v, got %v", validTTLs, ttl)
 	}
@@ -260,26 +255,20 @@ func TestDetectAnomalies(t *testing.T) {
 	tracker := NewTracker(10)
 
 	// Create normal keys with similar access patterns
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		tracker.RecordRead("normal1")
 		tracker.RecordRead("normal2")
 		tracker.RecordRead("normal3")
 	}
 
 	// Create anomalous key with much higher access
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		tracker.RecordRead("anomaly")
 	}
 
 	anomalies := tracker.DetectAnomalies()
 
-	found := false
-	for _, k := range anomalies {
-		if k == "anomaly" {
-			found = true
-			break
-		}
-	}
+	found := slices.Contains(anomalies, "anomaly")
 	if !found {
 		t.Error("Expected 'anomaly' to be detected as anomalous")
 	}
@@ -289,10 +278,10 @@ func TestGetGlobalStats(t *testing.T) {
 	tracker := NewTracker(10)
 
 	// Record some operations
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		tracker.RecordRead("key1")
 	}
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		tracker.RecordWrite("key2")
 	}
 
@@ -363,11 +352,11 @@ func TestConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// Spawn multiple goroutines reading and writing
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < 100; j++ {
+			for range 100 {
 				tracker.RecordRead("concurrent_key")
 				tracker.RecordWrite("concurrent_key")
 				tracker.GetStats("concurrent_key")
@@ -414,8 +403,8 @@ func BenchmarkRecordWrite(b *testing.B) {
 func BenchmarkGetHotKeys(b *testing.B) {
 	tracker := NewTracker(100)
 	// Setup: create many keys
-	for i := 0; i < 1000; i++ {
-		for j := 0; j < 10; j++ {
+	for i := range 1000 {
+		for range 10 {
 			tracker.RecordRead("key_" + string(rune(i)))
 		}
 	}
