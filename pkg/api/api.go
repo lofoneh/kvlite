@@ -2,6 +2,7 @@
 package api
 
 import (
+	"crypto/tls"
 	"fmt"
 	"log"
 	"net"
@@ -26,7 +27,7 @@ type Server struct {
 	wg           sync.WaitGroup
 
 	connMu  sync.Mutex // Protects conns and closing
-	conns   map[net.Conn]struct{}
+	conns   map[*session]struct{}
 	closing bool
 }
 
@@ -41,7 +42,7 @@ func NewServer(cfg *config.Config, eng *engine.Engine) *Server {
 		cfg:          cfg,
 		started:      time.Now(),
 		shutdownChan: make(chan struct{}),
-		conns:        make(map[net.Conn]struct{}),
+		conns:        make(map[*session]struct{}),
 	}
 }
 
@@ -58,12 +59,28 @@ func (s *Server) Listen() error {
 	if s.listener != nil {
 		return nil
 	}
+	var tlsConfig *tls.Config
+	if s.cfg.TLSCert != "" {
+		cert, err := tls.LoadX509KeyPair(s.cfg.TLSCert, s.cfg.TLSKey)
+		if err != nil {
+			return fmt.Errorf("failed to load the TLS certificate: %w", err)
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	}
+
 	ln, err := net.Listen("tcp", s.cfg.Address())
 	if err != nil {
 		return fmt.Errorf("failed to start server: %w", err)
 	}
+	addr, _ := ln.Addr().(*net.TCPAddr)
+	if s.cfg.Password == "" && addr != nil && !addr.IP.IsLoopback() {
+		log.Printf("WARNING: no password is set. Anyone who can reach %s can read and change all data.", addr)
+	}
+	if tlsConfig != nil {
+		ln = tls.NewListener(ln, tlsConfig)
+	}
 	s.listener = ln
-	log.Printf("kvlite server listening on %s", ln.Addr())
+	log.Printf("kvlite server listening on %s (TLS: %v)", ln.Addr(), tlsConfig != nil)
 	return nil
 }
 
@@ -75,6 +92,10 @@ func (s *Server) Start() error {
 	s.listenerMu.RLock()
 	ln := s.listener
 	s.listenerMu.RUnlock()
+
+	if s.cfg.IdleTimeout > 0 {
+		go s.closeIdleConnections()
+	}
 
 	for {
 		select {
@@ -89,47 +110,72 @@ func (s *Server) Start() error {
 			case <-s.shutdownChan:
 				return nil
 			default:
+				// Usually too many open files, which takes a moment to change
 				log.Printf("error accepting connection: %v", err)
+				time.Sleep(100 * time.Millisecond)
 				continue
 			}
 		}
 
-		// Check connection limit
-		if s.cfg.MaxConnections > 0 {
-			current := s.activeConns.Load()
-			if current >= int32(s.cfg.MaxConnections) {
-				log.Printf("connection limit reached, rejecting %s", conn.RemoteAddr())
+		// Connections are only added here, so the limit can't be exceeded
+		if s.cfg.MaxConnections > 0 && int(s.activeConns.Load()) >= s.cfg.MaxConnections {
+			log.Printf("connection limit reached, rejecting %s", conn.RemoteAddr())
+			if s.cfg.TLSCert == "" { // a TLS handshake would hold up other clients
 				_, _ = conn.Write([]byte("-" + errTooManyConns + "\r\n"))
-				conn.Close()
-				continue
 			}
+			go conn.Close()
+			continue
 		}
 
-		if !s.trackConn(conn) {
+		c := newSession(s.lastID.Add(1), conn)
+		c.setAuthenticated(s.cfg.Password == "")
+		if !s.track(c) {
 			conn.Close() // Shutdown started after this connection was accepted
 			continue
 		}
-		go s.handleConnection(conn)
+		go s.serve(c)
 	}
 }
 
-// trackConn registers a new connection, or returns false if the server is
-// shutting down.
-func (s *Server) trackConn(conn net.Conn) bool {
+// closeIdleConnections disconnects clients that have neither sent nor accepted
+// any data for the idle timeout.
+func (s *Server) closeIdleConnections() {
+	ticker := time.NewTicker(max(s.cfg.IdleTimeout/4, time.Millisecond))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.shutdownChan:
+			return
+		case <-ticker.C:
+		}
+		s.connMu.Lock()
+		for c := range s.conns {
+			if c.idleFor() > s.cfg.IdleTimeout {
+				log.Printf("closing idle connection: %s", c.conn.RemoteAddr())
+				go c.conn.Close() // TLS may wait to send a last message
+			}
+		}
+		s.connMu.Unlock()
+	}
+}
+
+// track registers a new connection, or returns false if the server is shutting
+// down.
+func (s *Server) track(c *session) bool {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	if s.closing {
 		return false
 	}
-	s.conns[conn] = struct{}{}
+	s.conns[c] = struct{}{}
 	s.wg.Add(1)
 	s.activeConns.Add(1)
 	return true
 }
 
-func (s *Server) untrackConn(conn net.Conn) {
+func (s *Server) untrack(c *session) {
 	s.connMu.Lock()
-	delete(s.conns, conn)
+	delete(s.conns, c)
 	s.connMu.Unlock()
 	s.activeConns.Add(-1)
 	s.wg.Done()
@@ -150,9 +196,9 @@ func (s *Server) Shutdown() error {
 	// without interrupting ones that are busy with a command.
 	s.connMu.Lock()
 	s.closing = true
-	for conn := range s.conns {
-		_ = conn.SetReadDeadline(time.Now())
-		_ = conn.SetWriteDeadline(time.Now().Add(shutdownWriteTimeout))
+	for c := range s.conns {
+		_ = c.conn.SetReadDeadline(time.Now())
+		_ = c.conn.SetWriteDeadline(time.Now().Add(shutdownWriteTimeout))
 	}
 	s.connMu.Unlock()
 

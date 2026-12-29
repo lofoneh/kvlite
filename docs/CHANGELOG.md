@@ -15,7 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `INCRBY`, `DECRBY`, `DBSIZE`, `TYPE`, `ECHO`, `FLUSHDB`, `FLUSHALL`, `UNLINK`,
   and the commands client libraries send when they connect
 - `DEL` and `EXISTS` accept multiple keys, and `PING` a message
+- `SET` options: `NX`, `XX`, `IFEQ` and `IFNE` to store a value on a condition,
+  `EX`, `PX`, `EXAT`, `PXAT` and `KEEPTTL` for the expiration, and `GET`
+- `SETNX`, `GETDEL`, `DELEX` (delete on a condition), `PSETEX`, `PEXPIRE`,
+  `EXPIREAT`, `PEXPIREAT` and `PTTL`
+- **Password**, with `--password-file` or `KVLITE_PASSWORD`, and `AUTH`
+- **TLS**, with `--tls-cert` and `--tls-key`
+- `--idle-timeout` closes connections that aren't used
+- A warning at startup if other machines can connect without a password
 - Go client: `Client.Do` runs any command, and `ErrNotFound`
+- Go client: `NewClientWithOptions`, and the options `Password`, `TLS` and `Timeout`
+- [SECURITY.md](SECURITY.md)
 
 ### Changed
 - **The old line protocol is gone**, so clients written for it stop working. The
@@ -37,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   files. See [STORAGE.md](STORAGE.md).
 - Compaction writes the snapshot in the background. Writes used to be blocked
   until it was finished.
+- `MSET` and `DEL` change all keys at the same moment, and after a crash either all
+  of the changes are there or none
+- `EXPIRE` with a TTL that isn't positive deletes the key instead of failing
+- Data files can only be read by the user running the server
+- docker-compose publishes the port only to the same machine
 - `EXPIRE` and `PERSIST` log only the new expiration, not the whole value
 - A clean shutdown flushes the log to disk
 - Only one server can use a data directory at a time
@@ -45,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `SCAN` skipping keys and returning others twice
+- Go client: idle connections that the server had closed being used again, and
+  `IdleTimeout` having no effect
+- Lock example letting two processes take the same lock
 - `INCR` and `DECR` wrapping around at the largest and smallest number
 - Keys and values that aren't valid UTF-8 being corrupted by compaction
 
@@ -261,9 +279,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [x] Analytics and smart scheduling
 - [x] Comprehensive tests and documentation
 
+- [x] Redis protocol
+- [x] Authentication and TLS
+
 ### Future
-- [ ] Authentication (AUTH command)
-- [ ] TLS/SSL support
 - [ ] Pub/Sub messaging
 - [ ] Lua scripting (EVAL)
 - [ ] Cluster mode / replication

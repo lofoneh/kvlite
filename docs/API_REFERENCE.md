@@ -14,6 +14,9 @@ redis-cli -p 6380
 The examples on this page show what `redis-cli` prints. Command names can be
 written in any case.
 
+If the server has a password, enter `AUTH password` first, or set the environment
+variable `REDISCLI_AUTH`. See [Security](SECURITY.md).
+
 For the protocol itself, and for connecting without a Redis client, see
 [Protocol](#protocol).
 
@@ -26,18 +29,67 @@ For the protocol itself, and for connecting without a Redis client, see
 Store a value. This replaces an existing value and removes its TTL.
 
 ```
-SET key value
+SET key value [NX | XX | IFEQ expected | IFNE expected] [GET]
+    [EX seconds | PX milliseconds | EXAT time | PXAT time | KEEPTTL]
 ```
 
-Keys and values can contain any bytes. Options such as `EX` and `NX` are not
-supported yet; use [`SETEX`](#setex) to set a TTL.
+Keys and values can contain any bytes.
 
-**Returns:** `OK`
+| Option | Meaning |
+|--------|---------|
+| `NX` | Only store the value if the key doesn't exist |
+| `XX` | Only store the value if the key exists |
+| `IFEQ expected` | Only store the value if the current one is `expected` |
+| `IFNE expected` | Only store the value if the current one isn't `expected`, or the key doesn't exist |
+| `GET` | Return the old value |
+| `EX`, `PX` | Expire after this many seconds or milliseconds |
+| `EXAT`, `PXAT` | Expire at this Unix time in seconds or milliseconds |
+| `KEEPTTL` | Keep the current TTL |
+
+No other client can change the key between the check and the change.
+
+**Returns:** `OK`, or nil if the condition isn't met. With `GET`, the old value, or
+nil if there was none, whether or not the new one was stored.
+
+**Errors:** `ERR invalid expire time in 'set' command` if the time isn't positive,
+or is over 100 years away
 
 ```
 > SET greeting "Hello World"
 OK
+> SET greeting "Hi" NX
+(nil)
+> SET session user123 EX 3600
+OK
 ```
+
+#### Example: a lock
+
+```
+> SET lock:report worker-1 NX EX 30             # take it, for up to 30 seconds
+OK
+> SET lock:report worker-2 NX EX 30             # nobody else can
+(nil)
+> SET lock:report worker-1 IFEQ worker-1 EX 30  # keep it for longer
+OK
+> DELEX lock:report IFEQ worker-1               # release it, if it's still ours
+(integer) 1
+```
+
+Use a value that is unique to each attempt. [examples/locks](../examples/locks/)
+has the complete code in Go.
+
+---
+
+### SETNX
+
+Store a value if the key doesn't exist, like `SET key value NX`.
+
+```
+SETNX key value
+```
+
+**Returns:** `1` if the value was stored, `0` if not
 
 ---
 
@@ -57,6 +109,18 @@ GET key
 > GET missing
 (nil)
 ```
+
+---
+
+### GETDEL
+
+Retrieve a value and delete the key.
+
+```
+GETDEL key
+```
+
+**Returns:** The value, or nil if the key doesn't exist
 
 ---
 
@@ -94,7 +158,8 @@ STRLEN key
 
 ### MSET
 
-Store multiple values.
+Store multiple values. Other clients see either all of them or none, and so does
+the server after a crash.
 
 ```
 MSET key value [key value ...]
@@ -111,7 +176,7 @@ OK
 
 ### MGET
 
-Retrieve multiple values.
+Retrieve multiple values, all from the same moment.
 
 ```
 MGET key [key ...]
@@ -163,18 +228,19 @@ DECRBY key amount
 
 ## Expiration Commands
 
-### SETEX
+### SETEX, PSETEX
 
-Store a value that expires.
+Store a value that expires, like `SET` with `EX` or `PX`.
 
 ```
 SETEX key seconds value
+PSETEX key milliseconds value
 ```
 
 **Returns:** `OK`
 
-**Errors:** `ERR invalid expire time` if `seconds` isn't positive, or is over 100
-years
+**Errors:** `ERR invalid expire time in 'setex' command` if the TTL isn't positive,
+or is over 100 years
 
 ```
 > SETEX session 3600 user123
@@ -183,18 +249,22 @@ OK
 
 ---
 
-### EXPIRE
+### EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT
 
-Set the TTL of an existing key.
+Set when an existing key expires, as a TTL or a Unix time. If that isn't in the
+future, the key is deleted.
 
 ```
 EXPIRE key seconds
+PEXPIRE key milliseconds
+EXPIREAT key time
+PEXPIREAT key time-in-milliseconds
 ```
 
-**Returns:** `1` if the TTL was set, `0` if the key doesn't exist
+**Returns:** `1` if the key exists, `0` if not
 
-**Errors:** `ERR invalid expire time` if `seconds` isn't positive, or is over 100
-years
+**Errors:** `ERR invalid expire time in 'expire' command` if it is over 100 years
+away
 
 ```
 > EXPIRE name 60
@@ -205,15 +275,16 @@ years
 
 ---
 
-### TTL
+### TTL, PTTL
 
-Get the remaining time to live.
+Get the remaining time to live, in seconds or milliseconds.
 
 ```
 TTL key
+PTTL key
 ```
 
-**Returns:** The number of seconds, rounded to the nearest one, or
+**Returns:** The time, rounded to the nearest second or millisecond, or
 - `-1` if the key has no TTL
 - `-2` if the key doesn't exist
 
@@ -240,7 +311,7 @@ PERSIST key
 
 ### DEL
 
-Delete keys. `UNLINK`, `DELETE` and `MDEL` do the same.
+Delete keys, all at the same moment. `UNLINK`, `DELETE` and `MDEL` do the same.
 
 ```
 DEL key [key ...]
@@ -252,6 +323,18 @@ DEL key [key ...]
 > DEL a b missing
 (integer) 2
 ```
+
+---
+
+### DELEX
+
+Delete a key if it has a certain value, or doesn't have it.
+
+```
+DELEX key [IFEQ expected | IFNE expected]
+```
+
+**Returns:** `1` if the key was deleted, `0` if not
 
 ---
 
@@ -360,6 +443,23 @@ FLUSHALL
 
 ## Connection Commands
 
+### AUTH
+
+Log in, if the server has a [password](SECURITY.md#password). Before that, only
+`AUTH`, `HELLO` and `QUIT` work.
+
+```
+AUTH [username] password
+```
+
+The only user name is `default`.
+
+**Returns:** `OK`
+
+**Errors:** `WRONGPASS invalid username-password pair or user is disabled.`
+
+---
+
 ### PING
 
 Check that the server responds.
@@ -384,15 +484,16 @@ ECHO message
 
 ### HELLO
 
-Get information about the server, and choose the version of the protocol.
+Get information about the server, and choose the version of the protocol. It can
+also log in and set the name of the connection.
 
 ```
-HELLO [2 | 3 [SETNAME name]]
+HELLO [2 | 3 [AUTH username password] [SETNAME name]]
 ```
 
 **Returns:** Names and values, including `server`, `version` and `proto`
 
-**Errors:** `NOPROTO unsupported protocol version`
+**Errors:** `NOPROTO unsupported protocol version`, and those of [`AUTH`](#auth)
 
 ---
 
@@ -626,7 +727,9 @@ ANOMALIES
 | `ERR wrong number of arguments for 'x' command` | Too few or too many arguments |
 | `ERR syntax error` | Unknown or incomplete options |
 | `ERR value is not an integer or out of range` | A number was expected |
-| `ERR invalid expire time` | The TTL isn't positive, or is over 100 years |
+| `ERR invalid expire time in 'x' command` | The time isn't positive, or is over 100 years away |
+| `NOAUTH Authentication required.` | The server has a password. Use [`AUTH`](#auth) first. |
+| `WRONGPASS ...` | The user name or password is wrong |
 | `ERR max number of clients reached` | The connection limit was reached. The connection is closed. |
 | `ERR Protocol error: ...` | The server received something that isn't RESP. The connection is closed. |
 
@@ -642,7 +745,7 @@ values as maps.
 - **Pipelining:** You can send many commands without waiting for replies, which is
   much faster than one at a time.
 - **Limits:** A command can be up to 64 MB in total, with up to 1,048,576
-  arguments.
+  arguments. Until the client has logged in, it is 16 KB and 10 arguments.
 - **Not supported:** transactions (`MULTI`), pub/sub, scripts, and data types
   other than strings.
 

@@ -2,9 +2,12 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
+	"time"
 )
 
 // Config holds the server configuration
@@ -17,6 +20,17 @@ type Config struct {
 
 	// MaxConnections limits concurrent connections (0 = unlimited)
 	MaxConnections int
+
+	// Password that clients must send before other commands (empty = none)
+	Password string
+
+	// TLSCert and TLSKey are the paths of PEM files. If they are set, the server
+	// only accepts TLS connections.
+	TLSCert string
+	TLSKey  string
+
+	// IdleTimeout closes connections without any traffic for this long (0 = never)
+	IdleTimeout time.Duration
 }
 
 // Default returns the default configuration
@@ -48,12 +62,16 @@ func LoadFromEnv() *Config {
 		}
 	}
 
+	cfg.Password = os.Getenv("KVLITE_PASSWORD")
+	cfg.TLSCert = os.Getenv("KVLITE_TLS_CERT")
+	cfg.TLSKey = os.Getenv("KVLITE_TLS_KEY")
+
 	return cfg
 }
 
 // Address returns the full address string (host:port)
 func (c *Config) Address() string {
-	return fmt.Sprintf("%s:%d", c.Host, c.Port)
+	return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
 }
 
 // Validate checks if the configuration is valid
@@ -64,6 +82,12 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxConnections < 0 {
 		return fmt.Errorf("invalid max connections: %d (must be >= 0)", c.MaxConnections)
+	}
+	if (c.TLSCert == "") != (c.TLSKey == "") {
+		return errors.New("TLS needs both a certificate and a key")
+	}
+	if c.IdleTimeout < 0 {
+		return fmt.Errorf("invalid idle timeout: %v (must be >= 0)", c.IdleTimeout)
 	}
 	return nil
 }

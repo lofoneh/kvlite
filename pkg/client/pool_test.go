@@ -19,13 +19,12 @@ type testServer struct {
 }
 
 func setupTestServer(t *testing.T) *testServer {
-	tmpDir := t.TempDir()
+	return setupWithConfig(t, &config.Config{Host: "localhost"}) // Random port
+}
 
-	cfg := &config.Config{
-		Host:           "localhost",
-		Port:           0, // Random port
-		MaxConnections: 0,
-	}
+func setupWithConfig(t *testing.T, cfg *config.Config) *testServer {
+	t.Helper()
+	tmpDir := t.TempDir()
 
 	eng, err := engine.New(engine.Options{
 		WALPath:         tmpDir,
@@ -79,11 +78,11 @@ func TestNewPool_Defaults(t *testing.T) {
 	}
 	defer pool.Close()
 
-	if pool.maxIdle != 5 {
-		t.Errorf("Expected default maxIdle 5, got %d", pool.maxIdle)
+	if pool.opts.MaxIdle != 5 {
+		t.Errorf("Expected default maxIdle 5, got %d", pool.opts.MaxIdle)
 	}
-	if pool.idleTimeout != 5*time.Minute {
-		t.Errorf("Expected default idleTimeout 5m, got %v", pool.idleTimeout)
+	if pool.opts.IdleTimeout != 5*time.Minute {
+		t.Errorf("Expected default idleTimeout 5m, got %v", pool.opts.IdleTimeout)
 	}
 }
 
@@ -99,11 +98,11 @@ func TestNewPool_CustomOptions(t *testing.T) {
 	}
 	defer pool.Close()
 
-	if pool.maxIdle != 10 {
-		t.Errorf("Expected maxIdle 10, got %d", pool.maxIdle)
+	if pool.opts.MaxIdle != 10 {
+		t.Errorf("Expected maxIdle 10, got %d", pool.opts.MaxIdle)
 	}
-	if pool.maxActive != 20 {
-		t.Errorf("Expected maxActive 20, got %d", pool.maxActive)
+	if pool.opts.MaxActive != 20 {
+		t.Errorf("Expected maxActive 20, got %d", pool.opts.MaxActive)
 	}
 }
 
