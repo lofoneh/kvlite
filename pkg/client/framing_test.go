@@ -2,7 +2,11 @@
 package client
 
 import (
+	"errors"
+	"maps"
+	"net"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -17,27 +21,103 @@ func newTestClient(t *testing.T) (*testServer, *Client) {
 	return ts, c
 }
 
-func TestClient_MGetReturnsEveryValueInOrder(t *testing.T) {
+func TestClient_AnyKeyAndValueRoundTrips(t *testing.T) {
+	ts, c := newTestClient(t)
+	defer ts.close()
+	defer c.Close()
+	_ = c.Set("victim", "safe")
+
+	pairs := map[string]string{
+		"k":           "x\r\nCLEAR",
+		"k\nCLEAR":    "line\nbreaks",
+		"with spaces": "a   b ",
+		"":            "",
+		"quotes":      `"'\n`,
+		"binary\xff":  "\x00\xff\xfe",
+		"looks nil":   "(nil)",
+		"looks bad":   "-ERR key not found",
+		"large":       strings.Repeat("x", 5<<20),
+	}
+	for k, v := range pairs {
+		if err := c.Set(k, v); err != nil {
+			t.Errorf("Set(%q): %v", k, err)
+		}
+		if got, err := c.Get(k); err != nil || got != v {
+			t.Errorf("Get(%q) = %.40q, %v; want %.40q", k, got, err, v)
+		}
+	}
+	if err := c.MSet(pairs); err != nil {
+		t.Errorf("MSet: %v", err)
+	}
+	keys := []string{"missing"}
+	for k := range pairs {
+		keys = append(keys, k)
+	}
+	if got, err := c.MGet(keys); err != nil || !maps.Equal(got, pairs) {
+		t.Errorf("MGet returned %d values that differ from the %d stored (%v)", len(got), len(pairs), err)
+	}
+	if v, err := c.Get("victim"); err != nil || v != "safe" {
+		t.Errorf("victim = %q, %v; an injected command ran", v, err)
+	}
+}
+
+func TestClient_EmptyLists(t *testing.T) {
+	ts, c := newTestClient(t)
+	defer ts.close()
+	defer c.Close()
+	if got, err := c.MGet(nil); err != nil || len(got) != 0 {
+		t.Errorf("MGet(nil) = %q, %v; want empty", got, err)
+	}
+	if err := c.MSet(nil); err != nil {
+		t.Errorf("MSet(nil): %v", err)
+	}
+}
+
+func TestClient_NotFound(t *testing.T) {
+	ts, c := newTestClient(t)
+	defer ts.close()
+	defer c.Close()
+	if _, err := c.Get("missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get: err = %v, want ErrNotFound", err)
+	}
+	if err := c.Delete("missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Delete: err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestClient_Do(t *testing.T) {
+	ts, c := newTestClient(t)
+	defer ts.close()
+	defer c.Close()
+	for _, tt := range []struct {
+		args []string
+		want any
+	}{
+		{[]string{"SET", "k", "v"}, "OK"},
+		{[]string{"EXPIRE", "k", "60"}, int64(1)},
+		{[]string{"MGET", "k", "missing"}, []any{"v", nil}},
+		{[]string{"SCAN", "0"}, []any{"0", []any{"k"}}},
+	} {
+		if got, err := c.Do(tt.args[0], tt.args[1:]...); err != nil || !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%q = %#v, %v; want %#v", tt.args, got, err, tt.want)
+		}
+	}
+}
+
+func TestClient_ErrorReplyKeepsTheConnection(t *testing.T) {
 	ts, c := newTestClient(t)
 	defer ts.close()
 	defer c.Close()
 
-	_ = c.Set("a", "1")
-	_ = c.Set("b", "two words")
-	got, err := c.MGet([]string{"a", "missing", "b"})
-	if err != nil {
-		t.Fatalf("MGet: %v", err)
+	var serverErr Error
+	if _, err := c.Do("INCR"); !errors.As(err, &serverErr) || !strings.HasPrefix(string(serverErr), "ERR wrong number") {
+		t.Errorf("err = %v, want an Error about the arguments", err)
 	}
-	if want := []string{"1", "(nil)", "two words"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("MGet = %q, want %q", got, want)
+	if _, err := c.Do("PING"); err != nil {
+		t.Errorf("PING after an error: %v", err)
 	}
-
-	// The pooled connection must not hand leftovers to the next command.
-	if v, err := c.Get("a"); err != nil || v != "1" {
-		t.Errorf("Get after MGet = %q, %v; want 1", v, err)
-	}
-	if got, err := c.MGet(nil); err != nil || len(got) != 0 {
-		t.Errorf("MGet(nil) = %q, %v; want empty", got, err)
+	if s := c.Stats(); s["active"] != 1 {
+		t.Errorf("%d connections opened, want 1", s["active"])
 	}
 }
 
@@ -45,13 +125,17 @@ func TestPool_DoesNotReuseConnectionWithUnreadReply(t *testing.T) {
 	ts, c := newTestClient(t)
 	defer ts.close()
 	defer c.Close()
-	_ = c.MSet(map[string]string{"a": "1", "b": "2", "c": "3"})
+	_ = c.Set("a", "1")
 
 	conn, err := c.pool.Get()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.Do("KEYS", "*"); err != nil { // reads 1 of 3 lines
+	// Ask for two replies but read only one
+	if _, err := conn.conn.Write([]byte("PING\r\nPING\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.reader.ReadReply(); err != nil {
 		t.Fatal(err)
 	}
 	conn.Close()
@@ -61,44 +145,37 @@ func TestPool_DoesNotReuseConnectionWithUnreadReply(t *testing.T) {
 	}
 }
 
-func TestClient_RejectsNewlineInjection(t *testing.T) {
-	ts, c := newTestClient(t)
-	defer ts.close()
+func TestClient_ReplacesBrokenConnections(t *testing.T) {
+	ln, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for i := 0; ; i++ {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			reply := "+PONG\r\n"
+			if i == 0 {
+				reply = "HTTP/1.1 400 Bad Request\r\n"
+			}
+			_, _ = conn.Read(make([]byte, 100))
+			_, _ = conn.Write([]byte(reply))
+			defer conn.Close()
+		}
+	}()
+
+	c, err := NewClient(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer c.Close()
-	_ = c.Set("victim", "safe")
-
-	if err := c.Set("k", "x\nCLEAR"); err == nil {
-		t.Error("Set accepted a value containing a newline")
+	if _, err := c.Do("PING"); err == nil {
+		t.Error("accepted a reply that isn't RESP")
 	}
-	if _, err := c.Get("k\nCLEAR"); err == nil {
-		t.Error("Get accepted a key containing a newline")
-	}
-	if v, err := c.Get("victim"); err != nil || v != "safe" {
-		t.Errorf("victim = %q, %v; an injected command ran", v, err)
-	}
-}
-
-func TestClient_RejectsArgumentsThatWouldSplit(t *testing.T) {
-	ts, c := newTestClient(t)
-	defer ts.close()
-	defer c.Close()
-	_ = c.Set("a", "keep")
-
-	if err := c.Delete("a b"); err == nil {
-		t.Error("Delete accepted a key with a space")
-	}
-	if v, _ := c.Get("a"); v != "keep" {
-		t.Error(`Delete("a b") removed key "a"`)
-	}
-	if err := c.Set("", "v"); err == nil {
-		t.Error("Set accepted an empty key")
-	}
-	if _, err := c.MGet([]string{"a", "x y"}); err == nil {
-		t.Error("MGet accepted a key with a space")
-	}
-	// Two values with one space each still add up to an even argument count,
-	// so the server would store the wrong pairs and report success.
-	if err := c.MSet(map[string]string{"p": "1 2", "q": "3 4"}); err == nil {
-		t.Error("MSet accepted values with spaces")
+	if got, err := c.Do("PING"); err != nil || got != "PONG" {
+		t.Errorf("second PING = %v, %v; want PONG on a new connection", got, err)
 	}
 }

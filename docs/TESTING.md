@@ -218,33 +218,35 @@ Tests for configuration:
 - `TestAddress` - Address formatting
 - `TestValidate` - Validation rules
 
+### internal/resp
+
+Tests for the Redis protocol:
+
+- `TestReadCommand` - Commands as arrays and as lines of text
+- `TestReadCommand_ProtocolErrors` / `TestReadCommand_CutOff` - Invalid input
+- `TestReplies` - Writing and reading replies
+- `FuzzReadCommand` - Random input. Run it for longer with
+  `go test -fuzz FuzzReadCommand ./internal/resp`
+
 ### pkg/api
 
-Tests for TCP server:
+Tests for the server:
 
-- `TestServer_PING` - Health check
-- `TestServer_SET_GET` - Basic operations
-- `TestServer_DELETE` - Deletion
-- `TestServer_EXISTS` - Existence check
-- `TestServer_SETEX` / `TestServer_EXPIRE` - TTL commands
-- `TestServer_KEYS` / `TestServer_SCAN` - Key listing
-- `TestServer_MSET_MGET` - Batch operations
-- `TestServer_INCR_DECR` - Counters
-- `TestServer_MaxConnections` - Connection limits
-- `TestServer_ConcurrentOperations` - Concurrency
+- `TestCommands` - The reply to every command, as a table. Add new commands here.
+- `TestCommands_RESP3` - Version 3 of the protocol
+- `TestServer_LargePipelineDoesNotDeadlock` - Clients that don't read replies
+- `TestServer_ProtocolErrorClosesTheConnection` - Invalid input
+- `TestServer_ConnectionLimit` - Connection limits
+- `TestServer_Shutdown...` - Shutting down with clients connected
 
 ### pkg/client
 
-Tests for connection pool:
+Tests for the Go client:
 
-- `TestNewPool` - Pool initialization
-- `TestPool_GetAndPut` - Connection lifecycle
-- `TestPool_Stats` - Pool statistics
-- `TestPool_MaxActive` - Connection limits
-- `TestPool_Close` - Pool shutdown
-- `TestClient_SetGet` - High-level operations
-- `TestClient_ConcurrentOperations` - Concurrency
-
+- `TestPool_...` - Connection lifecycle and limits
+- `TestClient_AnyKeyAndValueRoundTrips` - Line breaks, quotes and binary data
+- `TestClient_NotFound` / `TestClient_ErrorReplyKeepsTheConnection` - Errors
+- `TestClient_ReplacesBrokenConnections` - Reconnecting
 ### tests (integration)
 
 End-to-end tests:

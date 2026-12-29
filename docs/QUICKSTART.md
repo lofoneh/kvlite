@@ -36,19 +36,21 @@ docker run -p 6380:6380 -v kvlite-data:/app/data kvlite
 
 ## Connect to the Server
 
-### Using netcat
+kvlite speaks the Redis protocol, so Redis tools and client libraries work with it.
+
+### Using redis-cli
 
 ```bash
-nc localhost 6380
+redis-cli -p 6380
 ```
 
-### Using telnet
+If you don't have it, you can run it with Docker:
 
 ```bash
-telnet localhost 6380
+docker run -it --rm --network host redis redis-cli -p 6380
 ```
 
-### Using the Go client
+### Using Go
 
 ```go
 package main
@@ -65,230 +67,119 @@ func main() {
     c.Set("greeting", "Hello, World!")
     value, _ := c.Get("greeting")
     fmt.Println(value) // Hello, World!
+
+    c.Do("EXPIRE", "greeting", "60") // any other command
 }
 ```
 
+`Get` returns `client.ErrNotFound` if the key doesn't exist. Other Go clients,
+such as [go-redis](https://github.com/redis/go-redis), work too.
+
 ### Using Node.js/TypeScript
 
-kvlite uses a simple line-based TCP protocol, making it easy to connect from any language. Here's a minimal TypeScript client:
-
 ```typescript
-import * as net from 'net';
+import { createClient } from 'redis'; // npm install redis
 
-const socket = new net.Socket();
+const client = createClient({ url: 'redis://localhost:6380' });
+await client.connect();
 
-socket.connect(6380, 'localhost', () => {
-  console.log('Connected to kvlite');
-});
-
-socket.on('data', (data) => {
-  console.log('Response:', data.toString().trim());
-});
-
-// Send commands
-socket.write('SET greeting "Hello from TypeScript!"\n');
-socket.write('GET greeting\n');
+await client.set('greeting', 'Hello from TypeScript!');
+console.log(await client.get('greeting'));
 ```
 
-For a complete example with Express.js, see the [typescript-url-shortener](../examples/typescript-url-shortener/) example which demonstrates:
-- TCP client implementation with connection handling
-- SETEX for data with TTL
-- INCR for atomic counters
-- Rate limiting patterns
+For a complete example with Express.js, see
+[typescript-url-shortener](../examples/typescript-url-shortener/).
+
+### Using Python
+
+```python
+import redis  # pip install redis
+
+r = redis.Redis(port=6380, decode_responses=True)
+r.set("greeting", "Hello from Python!")
+print(r.get("greeting"))
+```
+
+### Using netcat or telnet
+
+This works for simple commands. See
+[Without a Redis client](API_REFERENCE.md#without-a-redis-client).
+
+```bash
+nc localhost 6380
+```
 
 ## Basic Operations
 
-Once connected, you'll see:
-```
-+OK kvlite ready
-```
-
-### Store and Retrieve Data
+The examples below show what `redis-cli` prints.
 
 ```
-SET name Alice
-+OK
-
-GET name
-Alice
-```
-
-### Delete Data
-
-```
-DELETE name
-+OK
-
-GET name
--ERR key not found
-```
-
-### Check if Key Exists
-
-```
-SET active true
-+OK
-
-EXISTS active
-1
-
-EXISTS missing
-0
+> SET name "Alice Smith"
+OK
+> GET name
+"Alice Smith"
+> EXISTS name
+(integer) 1
+> DEL name
+(integer) 1
+> GET name
+(nil)
 ```
 
 ## Working with TTL (Time-To-Live)
 
-### Set Key with Expiration
-
 ```
-SETEX session 60 user123
-+OK
-```
-
-This key will automatically expire after 60 seconds.
-
-### Check Remaining TTL
-
-```
-TTL session
-58
+> SETEX session 60 user123        # expires after 60 seconds
+OK
+> TTL session
+(integer) 58
+> EXPIRE session 120              # change the TTL of an existing key
+(integer) 1
+> PERSIST session                 # remove it
+(integer) 1
+> TTL session                     # -1: no TTL, -2: no such key
+(integer) -1
 ```
 
-### Add TTL to Existing Key
+## Many Keys at Once
 
 ```
-SET permanent value
-+OK
-
-EXPIRE permanent 120
-1
-
-TTL permanent
-119
-```
-
-### Remove TTL
-
-```
-PERSIST permanent
-1
-
-TTL permanent
--1
-```
-
-## Batch Operations
-
-### Set Multiple Keys
-
-```
-MSET user:1 Alice user:2 Bob user:3 Charlie
-+OK
-```
-
-### Get Multiple Keys
-
-```
-MGET user:1 user:2 user:3
-Alice
-Bob
-Charlie
-```
-
-### Delete Multiple Keys
-
-```
-MDEL user:1 user:2 user:3
-3
+> MSET user:1 Alice user:2 Bob
+OK
+> MGET user:1 user:2 user:3
+1) "Alice"
+2) "Bob"
+3) (nil)
+> KEYS user:*
+1) "user:2"
+2) "user:1"
+> DEL user:1 user:2
+(integer) 2
 ```
 
 ## Counters
 
-### Increment
-
 ```
-INCR pageviews
-1
-
-INCR pageviews
-2
-
-INCR pageviews
-3
+> INCR pageviews
+(integer) 1
+> INCRBY pageviews 10
+(integer) 11
+> DECR pageviews
+(integer) 10
 ```
 
-### Decrement
+## Server and Analytics
 
 ```
-DECR stock
--1
-
-SET stock 100
-+OK
-
-DECR stock
-99
+> PING
+PONG
+> DBSIZE
+(integer) 1
+> HOTKEYS 1                       # the most used key, its reads and its writes
+1) 1) "pageviews"
+   2) (integer) 0
+   3) (integer) 3
 ```
-
-## Pattern Matching
-
-### List All Keys
-
-```
-KEYS *
-user:1
-user:2
-config:app
-```
-
-### Match Pattern
-
-```
-KEYS user:*
-user:1
-user:2
-```
-
-## Server Commands
-
-### Health Check
-
-```
-PING
-+PONG
-```
-
-### Server Info
-
-```
-INFO
-+OK keys=5 connections=1 wal_size=1024
-```
-
-### Detailed Statistics
-
-```
-STATS
-+OK keys=5 connections=1 wal_size=1024 wal_entries=10 ...
-```
-
-## Analytics (if enabled)
-
-### Analyze Key Access
-
-```
-ANALYZE popular_key
-+OK reads=150 writes=10 last_access=2024-01-15T10:30:00Z
-```
-
-### Find Hot Keys
-
-```
-HOTKEYS 5
-popular_key (reads=150 writes=10)
-another_key (reads=100 writes=5)
-```
-
 ## Configuration Options
 
 ### Start with Custom Port
@@ -297,10 +188,10 @@ another_key (reads=100 writes=5)
 ./bin/kvlite --port 7000
 ```
 
-### Enable Analytics
+### Disable Analytics
 
 ```bash
-./bin/kvlite --enable-analytics
+./bin/kvlite --enable-analytics=false
 ```
 
 ### Custom Data Directory
@@ -320,22 +211,6 @@ another_key (reads=100 writes=5)
 - Read the [API Reference](API_REFERENCE.md) for all commands
 - Check out [examples/](../examples/) for usage patterns
 - See [TESTING.md](TESTING.md) for running tests
-
-## Protocol Limits and Caveats
-
-The wire format is a single line per command, fields separated by spaces and
-terminated by `\n`. Two consequences worth knowing:
-
-- **Maximum command size: 4 MB.** Larger SET/MSET payloads are rejected (the
-  server's read buffer caps at this size).
-- **Values cannot contain `\n` and runs of spaces are collapsed.** Example:
-  `SET k "a   b"` stores the value as `"a b"`. If you need byte-exact
-  round-trip for arbitrary text, encode the value first (base64, URL-encode,
-  etc.) before SET, and decode after GET.
-- **If you write your own client, reject or encode line breaks in user input.**
-  The server runs whatever follows a `\n` as the next command, so an unchecked
-  value such as `x\nCLEAR` deletes every key. The Go client in `pkg/client`
-  returns `ErrInvalidArgument` instead of sending it.
 
 ## Troubleshooting
 

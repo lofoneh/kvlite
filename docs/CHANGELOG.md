@@ -9,7 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Redis protocol.** `redis-cli` and Redis client libraries now work with kvlite,
+  including pipelining, and keys and values can contain any bytes
+- `INCRBY`, `DECRBY`, `DBSIZE`, `TYPE`, `ECHO`, `FLUSHDB`, `FLUSHALL`, `UNLINK`,
+  and the commands client libraries send when they connect
+- `DEL` and `EXISTS` accept multiple keys, and `PING` a message
+- Go client: `Client.Do` runs any command, and `ErrNotFound`
+
 ### Changed
+- **The old line protocol is gone**, so clients written for it stop working. The
+  server sends no greeting, and all replies have the format Redis uses. For
+  example, `GET` of a missing key returns nil instead of an error. Lines of text
+  are still accepted as commands, but values with spaces need quotes.
+- **The Go client must be upgraded together with the server.** `Do` returns
+  replies as Go values and error replies as errors, `MGet` returns a map of the
+  keys that exist, and `ErrInvalidArgument` is gone because every argument is now
+  valid.
+- `INFO` uses the format of Redis, and `STATS`, `ANALYZE` and `HOTKEYS` return
+  lists instead of text
+- `CONFIG GET` returns names and values, and leaves out unknown parameters
+- `SYNC` is now `FSYNC`, because `redis-cli` uses `SYNC` for replication
+- `TTL` rounds to the nearest second instead of down
+- Commands are limited to 64 MB instead of 4 MB
 - **New storage format.** Data from 0.5 and 0.6 is imported on the first start,
   and the old files are kept as a backup. Older versions can't read the new
   files. See [STORAGE.md](STORAGE.md).
@@ -22,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Building kvlite requires Go 1.27 or later
 
 ### Fixed
+- `SCAN` skipping keys and returning others twice
+- `INCR` and `DECR` wrapping around at the largest and smallest number
 - Keys and values that aren't valid UTF-8 being corrupted by compaction
 
 ---

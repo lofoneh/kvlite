@@ -131,8 +131,8 @@ func TestPool_GetAndPut(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Do failed: %v", err)
 	}
-	if response != "+PONG" {
-		t.Errorf("Expected +PONG, got %s", response)
+	if response != "PONG" {
+		t.Errorf("Expected PONG, got %v", response)
 	}
 
 	// Return to pool
@@ -309,8 +309,8 @@ func TestConnection_Do(t *testing.T) {
 		args     []string
 		expected string
 	}{
-		{"PING", nil, "+PONG"},
-		{"SET", []string{"test", "value"}, "+OK"},
+		{"PING", nil, "PONG"},
+		{"SET", []string{"test", "value"}, "OK"},
 		{"GET", []string{"test"}, "value"},
 	}
 
@@ -321,7 +321,7 @@ func TestConnection_Do(t *testing.T) {
 			continue
 		}
 		if response != tc.expected {
-			t.Errorf("Do(%s) = %s, expected %s", tc.cmd, response, tc.expected)
+			t.Errorf("Do(%s) = %v, expected %s", tc.cmd, response, tc.expected)
 		}
 	}
 }
@@ -450,8 +450,8 @@ func TestClient_MGet(t *testing.T) {
 		t.Errorf("MGet failed: %v", err)
 	}
 
-	if len(values) != 2 || values[0] != "value1" || values[1] != "value2" {
-		t.Errorf("MGet = %q, want [value1 value2]", values)
+	if len(values) != 2 || values["mg1"] != "value1" || values["mg2"] != "value2" {
+		t.Errorf("MGet = %q, want value1 and value2", values)
 	}
 }
 
