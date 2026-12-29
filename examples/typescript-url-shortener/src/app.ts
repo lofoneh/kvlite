@@ -16,15 +16,10 @@ export async function createApp(): Promise<Application> {
   app.get('/health', async (_req: Request, res: Response) => {
     try {
       const client = await getKVLiteClient();
-      const healthy = await client.ping();
-
-      if (healthy) {
-        res.json({ status: 'healthy', kvlite: 'connected' });
-      } else {
-        res.status(503).json({ status: 'unhealthy', kvlite: 'disconnected' });
-      }
+      await client.ping();
+      res.json({ status: 'healthy', kvlite: 'connected' });
     } catch {
-      res.status(503).json({ status: 'unhealthy', kvlite: 'error' });
+      res.status(503).json({ status: 'unhealthy', kvlite: 'disconnected' });
     }
   });
 

@@ -1,6 +1,6 @@
 # KVLite URL Shortener
 
-A URL shortening service built with TypeScript, Express.js, and kvlite as the backend storage. This example demonstrates using kvlite as a Redis alternative for real-world applications.
+A URL shortening service built with TypeScript, Express.js, and kvlite as the backend storage. It talks to kvlite with [`redis`](https://www.npmjs.com/package/redis), the official Redis client for Node.js.
 
 ## Features
 
@@ -12,7 +12,7 @@ A URL shortening service built with TypeScript, Express.js, and kvlite as the ba
 
 ## Prerequisites
 
-- Node.js 18+
+- Node.js 20+
 - kvlite server running on localhost:6380
 
 ## Quick Start
@@ -122,14 +122,13 @@ Response:
 
 | Command | Usage |
 |---------|-------|
-| `SET` | Initialize click counters |
-| `SETEX` | Store URL mappings with TTL |
+| `SETEX` | Store URL mappings and click counters with TTL |
 | `GET` | Retrieve URL data |
-| `DELETE` | Remove URLs |
+| `DEL` | Remove URLs |
 | `EXISTS` | Check for code collisions |
 | `INCR` | Atomic click counting |
 | `TTL` | Check remaining expiration |
-| `EXPIRE` | Set key expiration |
+| `EXPIRE` | Delete old rate limit counters |
 | `PING` | Health checks |
 
 ## KVLite Key Schema
@@ -156,7 +155,7 @@ POST /shorten ──> Rate Limiter ──> URL Service ──> KVLite
                       |                 |
                       v                 v
                  INCR counter      SETEX url:{code}
-                                   SET clicks:{code}
+                                   SETEX clicks:{code}
 
 GET /:code ──────────────────────> URL Service ──> KVLite
                                         |

@@ -8,9 +8,8 @@ async function main() {
     console.log(`Connecting to kvlite at ${config.kvlite.host}:${config.kvlite.port}...`);
     const client = await getKVLiteClient();
 
-    if (await client.ping()) {
-      console.log('Connected to kvlite successfully');
-    }
+    await client.ping();
+    console.log('Connected to kvlite successfully');
 
     // Create and start Express app
     const app = await createApp();

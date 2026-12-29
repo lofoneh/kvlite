@@ -50,33 +50,21 @@ stop_server() {
     echo -e "${GREEN}✓${NC} kvlite stopped"
 }
 
-# Send command via PowerShell (Windows compatible)
+# Send a command and print the reply, which is a status like OK, a number, a
+# value without line breaks, or (nil)
 send_command() {
-    local cmd="$1"
-    if command -v powershell &> /dev/null; then
-        powershell -Command "
-            \$tcp = New-Object System.Net.Sockets.TcpClient('localhost', 6381);
-            \$stream = \$tcp.GetStream();
-            \$writer = New-Object System.IO.StreamWriter(\$stream);
-            \$reader = New-Object System.IO.StreamReader(\$stream);
-            [void]\$reader.ReadLine();
-            \$writer.WriteLine('$cmd'); \$writer.Flush();
-            \$response = \$reader.ReadLine();
-            \$tcp.Close();
-            Write-Output \$response;
-        " 2>/dev/null
-    else
-        # Fallback to /dev/tcp
-        exec 3<>/dev/tcp/localhost/6381
-        read -u 3 welcome
-        echo "$cmd" >&3
-        read -u 3 response
-        exec 3<&-
-        exec 3>&-
-        echo "$response"
-    fi
+    local reply
+    exec 3<>/dev/tcp/127.0.0.1/6381
+    printf '%s\r\n' "$1" >&3
+    IFS= read -r -u 3 reply
+    case "$reply" in
+        '$-1'*) reply="(nil)" ;;
+        '$'*) IFS= read -r -u 3 reply ;;
+        '+'* | ':'*) reply="${reply:1}" ;;
+    esac
+    exec 3>&-
+    echo "${reply%$'\r'}"
 }
-
 # Test 1: Basic persistence
 test_basic_persistence() {
     echo ""
@@ -89,19 +77,19 @@ test_basic_persistence() {
     # Write data
     echo "Writing test data..."
     result=$(send_command "SET key1 value1")
-    if [[ "$result" != "+OK" ]]; then
+    if [[ "$result" != "OK" ]]; then
         echo -e "${RED}✗${NC} Failed to SET key1"
         return 1
     fi
     
     result=$(send_command "SET key2 value2")
-    if [[ "$result" != "+OK" ]]; then
+    if [[ "$result" != "OK" ]]; then
         echo -e "${RED}✗${NC} Failed to SET key2"
         return 1
     fi
     
     result=$(send_command "SET key3 value3")
-    if [[ "$result" != "+OK" ]]; then
+    if [[ "$result" != "OK" ]]; then
         echo -e "${RED}✗${NC} Failed to SET key3"
         return 1
     fi
@@ -157,7 +145,7 @@ test_delete_persistence() {
     
     # Verify deletion persisted
     result=$(send_command "GET temp")
-    if [[ "$result" == *"key not found"* ]]; then
+    if [[ "$result" == "(nil)" ]]; then
         echo -e "${GREEN}✓${NC} DELETE persisted correctly"
     else
         echo -e "${RED}✗${NC} DELETE not persisted (got: $result)"
@@ -187,7 +175,7 @@ test_clear_persistence() {
     
     # Verify only 'd' exists
     result=$(send_command "GET a")
-    if [[ "$result" != *"key not found"* ]]; then
+    if [[ "$result" != "(nil)" ]]; then
         echo -e "${RED}✗${NC} Key 'a' should not exist"
         return 1
     fi

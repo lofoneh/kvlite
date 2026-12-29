@@ -1,4 +1,4 @@
-import { getKVLiteClient, KVLitePool } from '../kvlite-client';
+import { getKVLiteClient } from '../kvlite-client';
 import { config } from '../config';
 import { RateLimitResult } from '../types';
 
@@ -7,8 +7,6 @@ import { RateLimitResult } from '../types';
  * Based on the pattern from examples/rate_limiting/main.go
  */
 export class RateLimiter {
-  private client: KVLitePool | null = null;
-
   /**
    * Check rate limit for an identifier (IP, API key, etc.)
    */
@@ -16,8 +14,6 @@ export class RateLimiter {
     if (!config.rateLimit.enabled) {
       return { allowed: true, remaining: Infinity, resetIn: 0 };
     }
-
-    this.client = await getKVLiteClient();
 
     const windowSeconds = config.rateLimit.windowSeconds;
     const maxRequests = config.rateLimit.maxRequests;
@@ -27,12 +23,14 @@ export class RateLimiter {
     const key = `ratelimit:urlshorten:${identifier}:${window}`;
 
     try {
+      const client = await getKVLiteClient();
+
       // Atomic increment
-      const count = await this.client.incr(key);
+      const count = await client.incr(key);
 
       // Set expiry on first request in window
       if (count === 1) {
-        await this.client.expire(key, windowSeconds);
+        await client.expire(key, windowSeconds);
       }
 
       const allowed = count <= maxRequests;
