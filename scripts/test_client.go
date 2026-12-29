@@ -1,105 +1,85 @@
-// scripts/client_test.go
-// Simple test client for kvlite
+// scripts/test_client.go
+// Simple test client for kvlite. redis-cli works too: redis-cli -p 6380
 package main
 
 import (
 	"bufio"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"strings"
-	"time"
+
+	"github.com/lofoneh/kvlite/pkg/client"
 )
 
 func main() {
-	addr := "localhost:6390"
+	addr := "localhost:6380"
 	if len(os.Args) > 1 {
 		addr = os.Args[1]
 	}
 
 	fmt.Printf("Connecting to kvlite at %s...\n", addr)
-
-	conn, err := net.Dial("tcp", addr)
+	c, err := client.NewClient(addr)
 	if err != nil {
 		log.Fatalf("Failed to connect: %v", err)
 	}
-	defer conn.Close()
+	defer c.Close()
 
-	// Read welcome message
-	reader := bufio.NewReader(conn)
-	welcome, _ := reader.ReadString('\n')
-	fmt.Print(welcome)
-
-	// Run test commands
-	commands := []string{
+	fmt.Println("\nRunning test commands:")
+	fmt.Println("=====================")
+	for _, line := range []string{
 		"PING",
 		"SET user:1 Alice",
 		"SET user:2 Bob",
 		"GET user:1",
-		"GET user:2",
+		"MGET user:1 user:2 user:999",
 		"EXISTS user:1",
 		"EXISTS user:999",
-		"DELETE user:2",
+		"DEL user:2",
 		"GET user:2",
-		"INFO",
+		"INFO server",
+	} {
+		fmt.Printf("> %s\n", line)
+		run(c, line)
 	}
 
-	fmt.Println("\nRunning test commands:")
-	fmt.Println("=====================")
-
-	for _, cmd := range commands {
-		fmt.Printf("> %s\n", cmd)
-
-		// Send command
-		fmt.Fprintf(conn, "%s\n", cmd)
-
-		// Read response
-		response, err := reader.ReadString('\n')
-		if err != nil {
-			log.Printf("Error reading response: %v", err)
-			continue
-		}
-
-		fmt.Printf("< %s", response)
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	fmt.Println("\n✓ All tests completed successfully!")
-
-	// Interactive mode
 	fmt.Println("\nEntering interactive mode. Type 'exit' to quit.")
-
 	scanner := bufio.NewScanner(os.Stdin)
-	for {
-		fmt.Print("> ")
-		if !scanner.Scan() {
-			break
-		}
-
+	for fmt.Print("> "); scanner.Scan(); fmt.Print("> ") {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-
 		if line == "exit" {
-			break
+			return
 		}
-
-		// Send command
-		fmt.Fprintf(conn, "%s\n", line)
-
-		// Read response
-		response, err := reader.ReadString('\n')
-		if err != nil {
-			log.Printf("Error: %v", err)
-			break
+		if line != "" {
+			run(c, line)
 		}
+	}
+}
 
-		fmt.Printf("< %s", response)
+// run sends a command, whose arguments are separated by spaces, and prints the
+// reply.
+func run(c *client.Client, line string) {
+	words := strings.Fields(line)
+	reply, err := c.Do(words[0], words[1:]...)
+	if err != nil {
+		fmt.Printf("< (error) %v\n", err)
+		return
+	}
+	printReply("< ", reply)
+}
 
-		if strings.HasPrefix(response, "+OK goodbye") {
-			break
+func printReply(prefix string, reply any) {
+	switch reply := reply.(type) {
+	case nil:
+		fmt.Println(prefix + "(nil)")
+	case []any:
+		if len(reply) == 0 {
+			fmt.Println(prefix + "(empty list)")
 		}
+		for i, item := range reply {
+			printReply(fmt.Sprintf("%s%d) ", prefix, i+1), item)
+		}
+	default:
+		fmt.Printf("%s%v\n", prefix, reply)
 	}
 }

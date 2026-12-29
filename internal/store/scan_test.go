@@ -9,34 +9,93 @@ import (
 	"time"
 )
 
-func TestStore_ScanHandlesOutOfRangeArguments(t *testing.T) {
-	s := New()
-	for i := range 5 {
-		s.Set(fmt.Sprintf("k%d", i), "v")
-	}
-
-	tests := []struct {
-		name          string
-		cursor, count int
-		wantKeys      int
-	}{
-		{"negative cursor", -1, 10, 0},
-		{"smallest cursor", math.MinInt, 10, 0},
-		{"cursor past the end", 99, 10, 0},
-		{"cursor plus count overflows", 1, math.MaxInt, 4},
-		{"negative count uses default", 0, -1, 5},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			next, keys, more := s.Scan(tt.cursor, "*", tt.count)
-			if len(keys) != tt.wantKeys || next != 0 || more {
-				t.Errorf("Scan(%d, %d) = next %d, %d keys, more %v; want 0, %d, false",
-					tt.cursor, tt.count, next, len(keys), more, tt.wantKeys)
-			}
-		})
+// scanAll runs a complete iteration and calls between after every page
+func scanAll(t *testing.T, s *Store, pattern string, count int, between func()) map[string]int {
+	t.Helper()
+	found := map[string]int{}
+	for cursor, pages := 0, 0; ; pages++ {
+		next, keys := s.Scan(cursor, pattern, count)
+		for _, k := range keys {
+			found[k]++
+		}
+		if next == 0 {
+			return found
+		}
+		if next <= cursor || pages > numBuckets {
+			t.Fatalf("cursor went from %d to %d after %d pages", cursor, next, pages)
+		}
+		cursor = next
+		between()
 	}
 }
 
+func TestStore_ScanFindsEveryKeyOnce(t *testing.T) {
+	for _, keys := range []int{0, 1, 100, 5000} {
+		for _, count := range []int{1, 10, 1000, math.MaxInt} {
+			s := New()
+			for i := range keys {
+				s.Set(fmt.Sprintf("key%d", i), "v")
+				s.Set(fmt.Sprintf("other%d", i), "v")
+			}
+			found := scanAll(t, s, "key*", count, func() {})
+			if len(found) != keys {
+				t.Errorf("%d keys, count %d: found %d", keys, count, len(found))
+			}
+			for k, n := range found {
+				if n != 1 {
+					t.Errorf("%d keys, count %d: %s was returned %d times", keys, count, k, n)
+				}
+			}
+		}
+	}
+}
+
+func TestStore_ScanFindsUnchangedKeysWhileOthersChange(t *testing.T) {
+	s := New()
+	for i := range 1000 {
+		s.Set(fmt.Sprintf("stable%d", i), "v")
+		s.Set(fmt.Sprintf("removed%d", i), "v")
+	}
+	step := 0
+	found := scanAll(t, s, "stable*", 10, func() {
+		for range 20 {
+			s.Delete(fmt.Sprintf("removed%d", step))
+			s.Set(fmt.Sprintf("added%d", step), "v")
+			s.Set(fmt.Sprintf("stable%d", step%1000), "changed")
+			step++
+		}
+	})
+	if len(found) != 1000 {
+		t.Errorf("found %d of 1000 keys that existed the whole time", len(found))
+	}
+}
+
+func TestStore_ScanPageSize(t *testing.T) {
+	s := New()
+	for i := range 10_000 { // about 10 keys in each bucket
+		s.Set(fmt.Sprintf("key%d", i), "v")
+	}
+	if _, keys := s.Scan(0, "*", 50); len(keys) < 50 || len(keys) > 100 {
+		t.Errorf("count 50 returned %d keys", len(keys))
+	}
+	if next, keys := s.Scan(0, "nothing*", 50); next == 0 || len(keys) != 0 {
+		t.Errorf("no matches: next %d with %d keys; want to continue later", next, len(keys))
+	}
+}
+
+func TestStore_ScanHandlesOutOfRangeArguments(t *testing.T) {
+	s := New()
+	s.Set("k", "v")
+	s.SetWithExpiry("expired", "v", 1)
+	for _, cursor := range []int{-1, math.MinInt, numBuckets, math.MaxInt} {
+		if next, keys := s.Scan(cursor, "*", 10); next != 0 || len(keys) != 0 {
+			t.Errorf("cursor %d: next %d with %d keys, want 0, 0", cursor, next, len(keys))
+		}
+	}
+	if found := scanAll(t, s, "*", -1, func() {}); len(found) != 1 || found["k"] != 1 {
+		t.Errorf("negative count: found %v, want only k", found)
+	}
+}
 func TestMatchPattern(t *testing.T) {
 	tests := []struct {
 		pattern, str string

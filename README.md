@@ -9,12 +9,12 @@ A fast, lightweight in-memory key-value store written in Go with persistence, TT
 
 ## Features
 
-- **Performance**: about 40-55 ns per in-process GET; about 75k GETs a second over TCP on one connection (see [Benchmarks](#benchmarks))
+- **Performance**: about 50 ns per in-process GET; about 100k GETs a second over TCP on one connection, or 900k with pipelining (see [Benchmarks](#benchmarks))
 - **Persistence**: Write-Ahead Log (WAL) with crash recovery
 - **TTL Support**: Per-key expiration with lazy and background cleanup
 - **Snapshots**: Point-in-time snapshots for efficient compaction
 - **Analytics**: Track access patterns, detect hot keys, suggest TTLs
-- **Redis-like Protocol**: Familiar command syntax over TCP
+- **Redis Protocol**: Works with `redis-cli` and Redis client libraries
 - **Zero Dependencies**: Pure Go standard library
 
 ## Quick Start
@@ -26,17 +26,20 @@ make build
 # Run server
 ./bin/kvlite
 
-# Connect with netcat or telnet
-nc localhost 6380
+# Connect with redis-cli, or any Redis client library
+redis-cli -p 6380
 ```
 
 ```
-+OK kvlite ready
-SET greeting "Hello, World!"
-+OK
-GET greeting
-Hello, World!
+127.0.0.1:6380> SET greeting "Hello, World!"
+OK
+127.0.0.1:6380> GET greeting
+"Hello, World!"
 ```
+
+Tested with go-redis, redis-py, node-redis, ioredis and Jedis. kvlite stores
+strings only, and doesn't have transactions, pub/sub or scripts. The
+[API Reference](docs/API_REFERENCE.md) lists all commands.
 
 ## Installation
 
@@ -65,9 +68,10 @@ The named volume keeps your data when the container is removed.
 |---------|-------------|---------|
 | `SET key value` | Store a value | `SET name Alice` |
 | `GET key` | Retrieve a value | `GET name` |
-| `DELETE key` | Remove a key | `DELETE name` |
+| `DEL key ...` | Delete keys | `DEL name` |
 | `EXISTS key` | Check if key exists | `EXISTS name` |
 | `KEYS pattern` | List keys matching pattern | `KEYS user:*` |
+| `SCAN cursor` | List keys in small steps | `SCAN 0 MATCH user:*` |
 
 ### TTL Operations
 
@@ -84,7 +88,6 @@ The named volume keeps your data when the container is removed.
 |---------|-------------|---------|
 | `MSET k1 v1 k2 v2` | Set multiple keys | `MSET a 1 b 2 c 3` |
 | `MGET k1 k2 k3` | Get multiple keys | `MGET a b c` |
-| `MDEL k1 k2 k3` | Delete multiple keys | `MDEL a b c` |
 
 ### Counter Operations
 
@@ -92,6 +95,8 @@ The named volume keeps your data when the container is removed.
 |---------|-------------|---------|
 | `INCR key` | Increment by 1 | `INCR counter` |
 | `DECR key` | Decrement by 1 | `DECR counter` |
+| `INCRBY key n` | Increment by n | `INCRBY counter 10` |
+| `DECRBY key n` | Decrement by n | `DECRBY counter 10` |
 
 ### String Operations
 
@@ -106,11 +111,12 @@ The named volume keeps your data when the container is removed.
 |---------|-------------|
 | `PING` | Health check (returns PONG) |
 | `INFO` | Server information |
+| `DBSIZE` | Number of keys |
 | `STATS` | Detailed statistics |
 | `HEALTH` | Health check (JSON) |
-| `SYNC` | Force WAL flush |
+| `FSYNC` | Force WAL flush |
 | `COMPACT` | Force compaction |
-| `CLEAR` | Delete all keys |
+| `FLUSHALL` | Delete all keys |
 | `QUIT` | Close connection |
 
 ### Analytics Operations
@@ -205,18 +211,19 @@ make check
 
 ## Benchmarks
 
-Measured with `go test -bench . -benchmem` on an Intel Core 7 150U (4 CPUs, Go 1.26, Docker), Nov 2026.
-Store and Engine run in-process; Client goes over TCP on loopback, one request at a time.
+Measured with `go test -bench . -benchmem` on an Intel Core 7 150U (4 CPUs, Go 1.27, Docker), Dec 2026.
+Store and Engine run in-process. The others go over TCP on loopback with one connection: Client sends
+one request at a time, and Pipelined 100 at a time.
 
 ```
-BenchmarkStore_Get     40.9 ns/op     0 B/op    0 allocs/op
-BenchmarkStore_Set     73.9 ns/op    24 B/op    1 allocs/op
-BenchmarkEngine_Get    54.8 ns/op     0 B/op    0 allocs/op
-BenchmarkEngine_Set    2808 ns/op   368 B/op   14 allocs/op   (WAL write)
-BenchmarkClient_Get   13257 ns/op   176 B/op    8 allocs/op   (TCP)
-BenchmarkClient_Set   17912 ns/op   581 B/op   23 allocs/op   (TCP)
+BenchmarkStore_Get              47.5 ns/op     0 B/op    0 allocs/op
+BenchmarkStore_Set              65.6 ns/op    24 B/op    1 allocs/op
+BenchmarkEngine_Get             46.9 ns/op     0 B/op    0 allocs/op
+BenchmarkEngine_Set             1107 ns/op    24 B/op    1 allocs/op   (WAL write)
+BenchmarkClient_Get             9533 ns/op   128 B/op    7 allocs/op   (TCP)
+BenchmarkClient_Set            11205 ns/op   152 B/op    9 allocs/op   (TCP)
+BenchmarkServer_GETPipelined    1107 ns/op    57 B/op    5 allocs/op   (TCP)
 ```
-
 ## Documentation
 
 - [Quick Start Guide](docs/QUICKSTART.md)

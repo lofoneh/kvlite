@@ -12,9 +12,6 @@ export const config = {
     host: process.env.KVLITE_HOST || 'localhost',
     port: parseInt(process.env.KVLITE_PORT || '6380', 10),
     connectionTimeout: 5000,
-    commandTimeout: 3000,
-    logging: process.env.KVLITE_LOGGING !== 'false', // Enable by default
-    maxConnections: parseInt(process.env.KVLITE_MAX_CONNECTIONS || '10', 10),
   },
 
   // URL shortener settings

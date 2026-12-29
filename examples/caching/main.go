@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/lofoneh/kvlite/pkg/client"
@@ -57,7 +58,7 @@ func (uc *UserCache) GetUser(userID int) (*User, error) {
 
 	// Populate cache
 	data, _ := json.Marshal(user)
-	uc.client.Set(cacheKey, string(data))
+	uc.client.Do("SETEX", cacheKey, strconv.Itoa(uc.ttl), string(data))
 
 	return user, nil
 }

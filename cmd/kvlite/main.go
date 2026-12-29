@@ -12,6 +12,7 @@ import (
 
 	"github.com/lofoneh/kvlite/internal/config"
 	"github.com/lofoneh/kvlite/internal/engine"
+	"github.com/lofoneh/kvlite/internal/version"
 	"github.com/lofoneh/kvlite/pkg/api"
 )
 
@@ -26,19 +27,16 @@ var (
 	compactInterval  = flag.Duration("compact-interval", 1*time.Minute, "How often to check for compaction")
 	ttlCheckInterval = flag.Duration("ttl-check-interval", 1*time.Second, "How often to check for expired keys")
 	enableAnalytics  = flag.Bool("enable-analytics", true, "Enable AI-powered analytics and smart scheduling")
-	version          = flag.Bool("version", false, "Print version and exit")
+	showVersion      = flag.Bool("version", false, "Print version and exit")
 )
 
-const (
-	appVersion = "0.6.0"
-	appName    = "kvlite"
-)
+const appName = "kvlite"
 
 func main() {
 	flag.Parse()
 
-	if *version {
-		fmt.Printf("%s version %s\n", appName, appVersion)
+	if *showVersion {
+		fmt.Printf("%s version %s\n", appName, version.Version)
 		os.Exit(0)
 	}
 
@@ -118,7 +116,7 @@ func printBanner(cfg *config.Config) {
 ║   Fast In-Memory Key-Value Store      ║
 ╚═══════════════════════════════════════╝
 `
-	fmt.Printf(banner, appVersion)
+	fmt.Printf(banner, version.Version)
 	fmt.Printf("Configuration:\n")
 	fmt.Printf("  Address:         %s\n", cfg.Address())
 	fmt.Printf("  Max Connections: ")

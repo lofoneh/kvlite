@@ -4,106 +4,73 @@
 package main
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
 	"log"
-	"net"
 	"strconv"
-	"strings"
 	"time"
+
+	"github.com/lofoneh/kvlite/pkg/client"
 )
 
 // Counter provides atomic counter operations
 type Counter struct {
-	conn   net.Conn
-	reader *bufio.Reader
-	writer *bufio.Writer
+	client *client.Client
 }
 
 // NewCounter creates a new counter client
 func NewCounter(addr string) (*Counter, error) {
-	conn, err := net.Dial("tcp", addr)
+	c, err := client.NewClient(addr)
 	if err != nil {
 		return nil, err
 	}
-
-	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
-
-	// Read welcome message
-	reader.ReadString('\n')
-
-	return &Counter{
-		conn:   conn,
-		reader: reader,
-		writer: writer,
-	}, nil
+	return &Counter{client: c}, nil
 }
 
 // Close closes the connection
 func (c *Counter) Close() {
-	c.conn.Close()
+	c.client.Close()
 }
 
-// sendCommand sends a command and returns the response
-func (c *Counter) sendCommand(cmd string) (string, error) {
-	fmt.Fprintf(c.writer, "%s\n", cmd)
-	c.writer.Flush()
-
-	response, err := c.reader.ReadString('\n')
+// integer runs a command that replies with an integer
+func (c *Counter) integer(cmd string, args ...string) (int64, error) {
+	reply, err := c.client.Do(cmd, args...)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
-
-	return strings.TrimSpace(response), nil
+	return reply.(int64), nil
 }
 
 // Increment increments a counter and returns the new value
 func (c *Counter) Increment(name string) (int64, error) {
-	response, err := c.sendCommand(fmt.Sprintf("INCR %s", name))
-	if err != nil {
-		return 0, err
-	}
+	return c.integer("INCR", name)
+}
 
-	return strconv.ParseInt(response, 10, 64)
+// Add adds an amount to a counter and returns the new value
+func (c *Counter) Add(name string, amount int64) (int64, error) {
+	return c.integer("INCRBY", name, strconv.FormatInt(amount, 10))
 }
 
 // Decrement decrements a counter and returns the new value
 func (c *Counter) Decrement(name string) (int64, error) {
-	response, err := c.sendCommand(fmt.Sprintf("DECR %s", name))
-	if err != nil {
-		return 0, err
-	}
-
-	return strconv.ParseInt(response, 10, 64)
+	return c.integer("DECR", name)
 }
 
 // Get gets the current value of a counter
 func (c *Counter) Get(name string) (int64, error) {
-	response, err := c.sendCommand(fmt.Sprintf("GET %s", name))
+	value, err := c.client.Get(name)
+	if errors.Is(err, client.ErrNotFound) {
+		return 0, nil // Counter doesn't exist yet
+	}
 	if err != nil {
 		return 0, err
 	}
-
-	if strings.HasPrefix(response, "-ERR") {
-		return 0, nil // Counter doesn't exist yet
-	}
-
-	return strconv.ParseInt(response, 10, 64)
+	return strconv.ParseInt(value, 10, 64)
 }
 
 // Set sets a counter to a specific value
 func (c *Counter) Set(name string, value int64) error {
-	response, err := c.sendCommand(fmt.Sprintf("SET %s %d", name, value))
-	if err != nil {
-		return err
-	}
-
-	if response != "+OK" {
-		return fmt.Errorf("set failed: %s", response)
-	}
-
-	return nil
+	return c.client.Set(name, strconv.FormatInt(value, 10))
 }
 
 // Reset resets a counter to zero
@@ -132,7 +99,7 @@ func (p *PageViewTracker) GetPageViews(path string) (int64, error) {
 func (p *PageViewTracker) TrackUniqueVisitor(path string, visitorID string) error {
 	// In production, use a set or hyperloglog for unique counting
 	key := fmt.Sprintf("visitors:%s:%s", path, visitorID)
-	_, err := p.counter.sendCommand(fmt.Sprintf("SETEX %s 86400 1", key)) // 24 hour TTL
+	_, err := p.counter.client.Do("SETEX", key, "86400", "1") // 24 hour TTL
 	return err
 }
 
@@ -153,7 +120,7 @@ func (t *TimeWindowCounter) IncrementHourly(name string) (int64, error) {
 
 	// Set expiry (keep 48 hours of data)
 	if count == 1 {
-		t.counter.sendCommand(fmt.Sprintf("EXPIRE %s %d", key, 48*3600))
+		t.counter.client.Do("EXPIRE", key, strconv.Itoa(48*3600))
 	}
 
 	return count, nil
@@ -171,7 +138,7 @@ func (t *TimeWindowCounter) IncrementDaily(name string) (int64, error) {
 
 	// Set expiry (keep 30 days of data)
 	if count == 1 {
-		t.counter.sendCommand(fmt.Sprintf("EXPIRE %s %d", key, 30*86400))
+		t.counter.client.Do("EXPIRE", key, strconv.Itoa(30*86400))
 	}
 
 	return count, nil
@@ -241,7 +208,7 @@ func main() {
 	fmt.Println("\n3. Active Users Counter")
 
 	// Simulate users logging in/out
-	counter.sendCommand("SET active:users 0")
+	counter.Reset("active:users")
 
 	fmt.Println("   Users logging in:")
 	for i := 1; i <= 5; i++ {
@@ -283,10 +250,7 @@ func main() {
 	for range 3 {
 		counter.Increment("stats:orders:total")
 		counter.Increment("stats:orders:today")
-		// Add revenue (simulated)
-		response, _ := counter.sendCommand("GET stats:revenue:today")
-		current, _ := strconv.ParseInt(response, 10, 64)
-		counter.Set("stats:revenue:today", current+199)
+		counter.Add("stats:revenue:today", 199) // in cents
 	}
 
 	total, _ := counter.Get("stats:orders:total")

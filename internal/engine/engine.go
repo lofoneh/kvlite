@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -350,11 +351,14 @@ func (e *Engine) IncrBy(key string, delta int64) (int64, error) {
 	if entry, ok := e.store.GetEntry(key); ok {
 		parsed, err := strconv.ParseInt(entry.Value, 10, 64)
 		if err != nil {
-			return 0, fmt.Errorf("value is not an integer")
+			return 0, errors.New("value is not an integer or out of range")
 		}
 		current, expiresAt = parsed, entry.ExpiresAt
 	}
 	newVal := current + delta
+	if delta > 0 && newVal < current || delta < 0 && newVal > current {
+		return 0, errors.New("increment or decrement would overflow")
+	}
 
 	if err := e.put(key, strconv.FormatInt(newVal, 10), expiresAt); err != nil {
 		return 0, err
@@ -406,13 +410,24 @@ func (e *Engine) TTL(key string) time.Duration {
 	return e.store.TTL(key)
 }
 
+// ExpiresAt returns when a key expires (Unix nanoseconds, 0 means never), and
+// whether it exists. Unlike Get, it doesn't count as an access.
+func (e *Engine) ExpiresAt(key string) (int64, bool) {
+	entry, ok := e.store.GetEntry(key)
+	if !ok {
+		return 0, false
+	}
+	return entry.ExpiresAt, true
+}
+
 // Keys returns all keys matching the pattern
 func (e *Engine) Keys(pattern string) []string {
 	return e.store.Keys(pattern)
 }
 
-// Scan returns keys with pagination
-func (e *Engine) Scan(cursor int, pattern string, count int) (int, []string, bool) {
+// Scan returns some of the keys matching pattern, and the cursor for the next
+// call. See store.Scan.
+func (e *Engine) Scan(cursor int, pattern string, count int) (int, []string) {
 	return e.store.Scan(cursor, pattern, count)
 }
 
@@ -662,6 +677,11 @@ func (e *Engine) trackRequestRate() {
 	rate := float64(count) / (float64(elapsedNs) / float64(time.Second))
 	e.scheduler.RecordRequestRate(rate)
 	e.requestCounter.Store(0)
+}
+
+// AnalyticsEnabled reports whether access statistics are collected
+func (e *Engine) AnalyticsEnabled() bool {
+	return e.enableAnalytics && e.analytics != nil
 }
 
 // GetKeyStats returns analytics for a specific key

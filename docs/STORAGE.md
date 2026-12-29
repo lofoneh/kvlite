@@ -23,7 +23,7 @@ Every write goes to the log before it is applied in memory.
 | Default | Nothing is lost | The most recent writes can be lost |
 | `--sync-mode` | Nothing is lost | Nothing is lost, but writes are much slower |
 
-`SYNC` flushes everything written so far, in either mode. A clean shutdown does too.
+`FSYNC` flushes everything written so far, in either mode. A clean shutdown does too.
 
 ## Compaction
 
