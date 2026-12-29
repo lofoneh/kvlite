@@ -152,26 +152,40 @@ Tests for the engine (store + WAL):
 - `TestEngine_Recovery` - Crash recovery
 - `TestEngine_RecoveryWithClear` - Recovery with CLEAR operations
 - `TestEngine_MultipleCycles` - Multiple restart cycles
+- `TestEngine_RandomWorkloadSurvivesCrashes` - Random commands, crashes and compactions
+- `TestEngine_CrashAtEachStageOfCompaction` - Recovery from an interrupted compaction
+- `TestEngine_WritesDuringCompactionAreKept` - Concurrent writes and compaction
+- `TestEngine_ImportsV060Data` - Import of files written by the v0.6.0 release
+
+### internal/record
+
+Tests for the binary format shared by the WAL and snapshots:
+
+- `TestTruncationAtEveryByteYieldsAPrefix` - Interrupted writes
+- `TestEveryBitFlipIsDetected` - Corruption detection
+- `FuzzReader` - Arbitrary input (`go test -fuzz FuzzReader ./internal/record`)
 
 ### internal/wal
 
 Tests for Write-Ahead Log:
 
-- `TestRecord_EncodeDecodeValidate` - Record serialization
-- `TestRecord_CorruptedChecksum` - Corruption detection
 - `TestWAL_WriteAndReplay` - Write and replay operations
-- `TestWAL_Truncate` - WAL truncation
-- `TestWAL_ReadAll` - Reading all records
-- `TestWAL_EmptyReplay` - Empty WAL handling
+- `TestWAL_RotateAndRemove` - Segments
+- `TestWAL_TornFinalRecord` - Repair after a crash
+- `TestWAL_DamageIsReportedAndLeftAlone` - Corruption is never skipped
 
 ### internal/snapshot
 
 Tests for snapshots:
 
-- `TestSnapshot_CreateAndLoad` - Snapshot creation/loading
-- `TestSnapshot_Atomicity` - Atomic writes
-- `TestSnapshot_Exists` - Existence checks
-- `TestSnapshot_LargeDataset` - 10k+ keys
+- `TestSnapshot_RoundTrip` - Writing and loading, including 20k keys
+- `TestSnapshot_FailedWriteKeepsTheOldOne` - Atomic replacement
+- `TestSnapshot_AnyDamageIsAnError` - Corruption detection
+
+### internal/legacy
+
+Tests for importing data from kvlite 0.5 and 0.6. The files in `testdata` were
+written by the v0.6.0 release; don't regenerate them with a newer version.
 
 ### internal/ttl
 

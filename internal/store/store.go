@@ -34,6 +34,16 @@ func (s *Store) SetWithExpiry(key, value string, expiresAt int64) {
 	s.data[key] = &Entry{Value: value, ExpiresAt: expiresAt}
 }
 
+// SetExpiry changes when a key expires (Unix nanoseconds, 0 means never), even
+// if it has expired already. It does nothing if the key isn't there.
+func (s *Store) SetExpiry(key string, expiresAt int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry, ok := s.data[key]; ok {
+		s.data[key] = &Entry{Value: entry.Value, ExpiresAt: expiresAt}
+	}
+}
+
 // Get retrieves a value by key (with lazy expiration)
 // Returns the value and true if found and not expired, empty string and false otherwise
 func (s *Store) Get(key string) (string, bool) {
@@ -132,19 +142,26 @@ func (s *Store) Range(f func(key, value string) bool) {
 	}
 }
 
-// RangeWithTTL iterates over all non-expired entries with TTL info
-func (s *Store) RangeWithTTL(f func(key string, entry *Entry) bool) {
+// KeyEntry is a key with its entry
+type KeyEntry struct {
+	Key   string
+	Entry *Entry
+}
+
+// Entries returns all non-expired keys and entries at this moment. Only
+// pointers are copied, so it's quick, and since entries are never modified the
+// result stays valid without holding any lock.
+func (s *Store) Entries() []KeyEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	entries := make([]KeyEntry, 0, len(s.data))
 	for key, entry := range s.data {
-		if entry.IsExpired() {
-			continue
-		}
-		if !f(key, entry) {
-			break
+		if !entry.IsExpired() {
+			entries = append(entries, KeyEntry{key, entry})
 		}
 	}
+	return entries
 }
 
 // DeleteExpired removes all expired keys

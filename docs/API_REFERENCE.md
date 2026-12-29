@@ -617,7 +617,8 @@ SYNC
 
 ### COMPACT
 
-Force WAL compaction (creates snapshot).
+Force WAL compaction (creates snapshot). Other clients can keep reading and
+writing while it runs. See [Storage](STORAGE.md#compaction).
 
 ```
 COMPACT

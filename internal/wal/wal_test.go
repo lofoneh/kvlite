@@ -2,295 +2,387 @@
 package wal
 
 import (
-	"path/filepath"
+	"errors"
+	"fmt"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
-	"time"
+
+	"github.com/lofoneh/kvlite/internal/record"
 )
 
-func TestRecord_EncodeDecodeValidate(t *testing.T) {
-	tests := []struct {
-		name  string
-		op    OpType
-		key   string
-		value string
-	}{
-		{"simple set", OpSet, "key1", "value1"},
-		{"delete", OpDelete, "key1", ""},
-		{"clear", OpClear, "", ""},
-		{"special chars in key", OpSet, "key|with|pipes", "value"},
-		{"special chars in value", OpSet, "key", "value|with|pipes"},
-		{"newlines", OpSet, "key\nwith\nnewlines", "value\nwith\nnewlines"},
-		{"empty key", OpSet, "", "value"},
-		{"long value", OpSet, "key", "a very long value with lots of text"},
+func set(key, value string) record.Op {
+	return record.Op{Kind: record.Set, Key: key, Value: value}
+}
+
+// open opens the log and returns the keys of the operations it replayed
+func open(dir string, firstSeq uint64) (*WAL, []string, error) {
+	var keys []string
+	w, err := Open(Options{Dir: dir, FirstSeq: firstSeq}, func(op record.Op) error {
+		keys = append(keys, op.Key)
+		return nil
+	})
+	return w, keys, err
+}
+
+func mustOpen(t *testing.T, dir string, firstSeq uint64) (*WAL, []string) {
+	t.Helper()
+	w, keys, err := open(dir, firstSeq)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return w, keys
+}
+
+func mustAppend(t *testing.T, w *WAL, keys ...string) {
+	t.Helper()
+	for _, k := range keys {
+		if err := w.Append(set(k, "v")); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+}
+
+func mustRotate(t *testing.T, w *WAL) uint64 {
+	t.Helper()
+	seq, err := w.Rotate()
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	return seq
+}
+
+func expectKeys(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("replayed %q, want %q", got, want)
+	}
+}
+
+func appendRaw(t *testing.T, path string, data []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWAL_WriteAndReplay(t *testing.T) {
+	dir := t.TempDir()
+	w, keys := mustOpen(t, dir, 1)
+	expectKeys(t, keys)
+
+	want := []record.Op{
+		{Kind: record.Set, Key: "a", Value: "\xff\n\\n", ExpiresAt: 99},
+		{Kind: record.Expire, Key: "a", ExpiresAt: 100},
+		{Kind: record.Delete, Key: "a"},
+		{Kind: record.Clear},
+		{Kind: record.Set, Key: "big", Value: strings.Repeat("x", 5<<20)},
+	}
+	for _, op := range want[:2] {
+		if err := w.Append(op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Append(want[2:]...); err != nil { // one record, three operations
+		t.Fatal(err)
+	}
+	if w.Records() != 3 {
+		t.Errorf("Records = %d, want 3", w.Records())
+	}
+	size := w.Size()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create record
-			record := NewRecord(tt.op, tt.key, tt.value)
+	var got []record.Op
+	w, err := Open(Options{Dir: dir, FirstSeq: 1}, func(op record.Op) error {
+		got = append(got, op)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("replayed %d operations that differ from the %d written", len(got), len(want))
+	}
+	if w.Records() != 3 || w.Size() != size {
+		t.Errorf("after reopening: %d records, %d bytes; want 3, %d", w.Records(), w.Size(), size)
+	}
+}
 
-			// Validate checksum
-			if err := record.Validate(); err != nil {
-				t.Errorf("Validate() failed: %v", err)
+func TestWAL_RotateAndRemove(t *testing.T) {
+	dir := t.TempDir()
+	w, _ := mustOpen(t, dir, 1)
+	mustAppend(t, w, "a", "b")
+	if seq := mustRotate(t, w); seq != 2 {
+		t.Errorf("Rotate = %d, want 2", seq)
+	}
+	mustAppend(t, w, "c")
+	if w.Records() != 3 {
+		t.Errorf("Records = %d, want 3 across both segments", w.Records())
+	}
+	w.Close()
+
+	// Both segments are needed until a snapshot replaces the first
+	w, keys := mustOpen(t, dir, 1)
+	expectKeys(t, keys, "a", "b", "c")
+	if err := w.RemoveBefore(2); err != nil {
+		t.Fatal(err)
+	}
+	if w.Records() != 1 {
+		t.Errorf("Records = %d, want 1", w.Records())
+	}
+	mustAppend(t, w, "d")
+	w.Close()
+
+	w, keys = mustOpen(t, dir, 2)
+	expectKeys(t, keys, "c", "d")
+	w.Close()
+}
+
+func TestWAL_OpenRemovesSegmentsCoveredBySnapshot(t *testing.T) {
+	dir := t.TempDir()
+	w, _ := mustOpen(t, dir, 1)
+	mustAppend(t, w, "old")
+	mustRotate(t, w)
+	mustAppend(t, w, "new")
+	w.Close()
+
+	w, keys := mustOpen(t, dir, 2)
+	defer w.Close()
+	expectKeys(t, keys, "new")
+	if _, err := os.Stat(segmentPath(dir, 1)); err == nil {
+		t.Error("segment 1 was not removed")
+	}
+}
+
+func TestWAL_MissingSegmentIsAnError(t *testing.T) {
+	setup := func(t *testing.T) string {
+		dir := t.TempDir()
+		w, _ := mustOpen(t, dir, 1)
+		mustRotate(t, w)
+		mustRotate(t, w)
+		w.Close()
+		return dir
+	}
+	for _, missing := range []uint64{1, 2} {
+		dir := setup(t)
+		os.Remove(segmentPath(dir, missing))
+		if _, _, err := open(dir, 1); err == nil {
+			t.Errorf("opened a log without segment %d", missing)
+		}
+	}
+	if _, _, err := open(t.TempDir(), 5); err == nil {
+		t.Error("opened an empty directory although a snapshot expects segment 5")
+	}
+}
+
+func TestWAL_TornFinalRecord(t *testing.T) {
+	dir := t.TempDir()
+	w, _ := mustOpen(t, dir, 1)
+	mustAppend(t, w, "a", "b")
+	size := w.Size()
+	w.Close()
+
+	frame, err := record.AppendFrame(nil, set("torn", "value"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendRaw(t, segmentPath(dir, 1), frame[:len(frame)-3])
+
+	w, keys := mustOpen(t, dir, 1)
+	expectKeys(t, keys, "a", "b")
+	if w.Size() != size {
+		t.Errorf("Size = %d, want %d", w.Size(), size)
+	}
+	mustAppend(t, w, "c")
+	w.Close()
+
+	w, keys = mustOpen(t, dir, 1)
+	defer w.Close()
+	expectKeys(t, keys, "a", "b", "c")
+}
+
+func TestWAL_CrashWhileCreatingSegment(t *testing.T) {
+	for name, contents := range map[string][]byte{
+		"empty file":     {},
+		"partial header": []byte(magic[:5]),
+		"zeros":          make([]byte, 4096),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			w, _ := mustOpen(t, dir, 1)
+			mustAppend(t, w, "a")
+			w.Close()
+			if err := os.WriteFile(segmentPath(dir, 2), contents, 0644); err != nil {
+				t.Fatal(err)
 			}
 
-			// Encode
-			encoded := record.Encode()
+			w, keys := mustOpen(t, dir, 1)
+			expectKeys(t, keys, "a")
+			mustAppend(t, w, "b")
+			w.Close()
 
-			// Decode
-			decoded, err := Decode(encoded)
-			if err != nil {
-				t.Fatalf("Decode() failed: %v", err)
-			}
+			w, keys = mustOpen(t, dir, 1)
+			defer w.Close()
+			expectKeys(t, keys, "a", "b")
+		})
+	}
+}
 
-			// Compare
-			if decoded.Op != record.Op {
-				t.Errorf("Op mismatch: got %v, want %v", decoded.Op, record.Op)
+func TestWAL_DamageIsReportedAndLeftAlone(t *testing.T) {
+	tests := map[string]func(t *testing.T, dir string){
+		"changed byte": func(t *testing.T, dir string) {
+			data, _ := os.ReadFile(segmentPath(dir, 1))
+			data[headerSize+14] ^= 1
+			_ = os.WriteFile(segmentPath(dir, 1), data, 0644)
+		},
+		"incomplete segment that isn't the last": func(t *testing.T, dir string) {
+			info, _ := os.Stat(segmentPath(dir, 1))
+			_ = os.Truncate(segmentPath(dir, 1), info.Size()-1)
+		},
+		"renamed segment": func(t *testing.T, dir string) {
+			data, _ := os.ReadFile(segmentPath(dir, 1))
+			_ = os.WriteFile(segmentPath(dir, 2), data, 0644)
+		},
+		"newer format": func(t *testing.T, dir string) {
+			data, _ := os.ReadFile(segmentPath(dir, 2))
+			data[7]++
+			_ = os.WriteFile(segmentPath(dir, 2), data, 0644)
+		},
+	}
+	for name, damage := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			w, _ := mustOpen(t, dir, 1)
+			mustAppend(t, w, "a", "b")
+			mustRotate(t, w)
+			mustAppend(t, w, "c")
+			w.Close()
+
+			damage(t, dir)
+			before1, _ := os.ReadFile(segmentPath(dir, 1))
+			before2, _ := os.ReadFile(segmentPath(dir, 2))
+			if _, _, err := open(dir, 1); err == nil {
+				t.Fatal("damage was not reported")
 			}
-			if decoded.Key != record.Key {
-				t.Errorf("Key mismatch: got %v, want %v", decoded.Key, record.Key)
-			}
-			if decoded.Value != record.Value {
-				t.Errorf("Value mismatch: got %v, want %v", decoded.Value, record.Value)
-			}
-			if decoded.Checksum != record.Checksum {
-				t.Errorf("Checksum mismatch: got %v, want %v", decoded.Checksum, record.Checksum)
+			after1, _ := os.ReadFile(segmentPath(dir, 1))
+			after2, _ := os.ReadFile(segmentPath(dir, 2))
+			if !reflect.DeepEqual([][]byte{before1, before2}, [][]byte{after1, after2}) {
+				t.Error("Open changed a damaged log")
 			}
 		})
 	}
 }
 
-func TestRecord_TTLRoundTrip(t *testing.T) {
-	ttl := 30 * time.Second
-	record := NewRecordWithExpiry(OpSet, "key", "value", time.Now().Add(ttl).UnixNano())
+func TestWAL_TooLargeRecordDoesNotBreakTheLog(t *testing.T) {
+	w, _ := mustOpen(t, t.TempDir(), 1)
+	defer w.Close()
+	big := set("k", strings.Repeat("x", 1<<20))
+	err := w.Append(slices.Repeat([]record.Op{big}, record.MaxPayload>>20)...)
+	if !errors.Is(err, record.ErrTooLarge) {
+		t.Fatalf("err = %v, want ErrTooLarge", err)
+	}
+	mustAppend(t, w, "still works")
+}
 
-	if record.ExpiresAt == 0 {
-		t.Fatal("expected ExpiresAt to be set")
-	}
+// If a failed write can't be undone, later records would end up behind a
+// damaged one and be lost, so the log has to stop.
+func TestWAL_StopsAfterUnrecoverableError(t *testing.T) {
+	dir := t.TempDir()
+	w, _ := mustOpen(t, dir, 1)
+	mustAppend(t, w, "a")
+	w.file.Close() // makes every write, truncate and flush fail
 
-	encoded := record.Encode()
-	decoded, err := Decode(encoded)
-	if err != nil {
-		t.Fatalf("Decode failed: %v", err)
+	if err := w.Append(set("b", "v")); err == nil {
+		t.Fatal("Append reported success")
 	}
-	if decoded.ExpiresAt != record.ExpiresAt {
-		t.Errorf("ExpiresAt mismatch: got %d, want %d", decoded.ExpiresAt, record.ExpiresAt)
+	if w.Err() == nil {
+		t.Error("Err = nil after an unrecoverable error")
 	}
-	if decoded.TTL() <= 0 || decoded.TTL() > ttl {
-		t.Errorf("TTL out of expected range: got %v", decoded.TTL())
+	if err := w.Append(set("c", "v")); err == nil {
+		t.Error("the log accepted another write")
+	}
+	if _, err := w.Rotate(); err == nil {
+		t.Error("the log started a new segment")
+	}
+	if w.Records() != 1 {
+		t.Errorf("Records = %d, want 1", w.Records())
+	}
+	w.Close()
+
+	w, keys := mustOpen(t, dir, 1)
+	defer w.Close()
+	expectKeys(t, keys, "a")
+}
+
+func TestWAL_RefusesWritesAfterClose(t *testing.T) {
+	w, _ := mustOpen(t, t.TempDir(), 1)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(set("k", "v")); err == nil {
+		t.Error("Append succeeded on a closed WAL")
 	}
 }
 
-func TestDecode_RejectsLegacyV1Format(t *testing.T) {
-	// 5-field v1 record: timestamp|op|key|value|checksum
-	legacy := "1|SET|k|v|0\n"
-	_, err := Decode(legacy)
-	if err == nil {
-		t.Fatal("expected error decoding legacy v1 record, got nil")
+func TestWAL_ConcurrentUse(t *testing.T) {
+	dir := t.TempDir()
+	w, _ := mustOpen(t, dir, 1)
+
+	const writers, each = 4, 200
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() {
+			for j := range each {
+				if err := w.Append(set(fmt.Sprintf("%d-%d", i, j), "v")); err != nil {
+					t.Errorf("Append: %v", err)
+				}
+			}
+		})
 	}
-}
-
-func TestRecord_CorruptedChecksum(t *testing.T) {
-	record := NewRecord(OpSet, "key", "value")
-
-	// Corrupt the checksum
-	record.Checksum = 12345
-
-	if err := record.Validate(); err == nil {
-		t.Error("Expected validation error for corrupted checksum, got nil")
-	}
-}
-
-func TestWAL_WriteAndReplay(t *testing.T) {
-	// Create temp directory
-	tmpDir := t.TempDir()
-
-	// Create WAL
-	wal, err := New(Options{Path: tmpDir, SyncMode: false})
-	if err != nil {
-		t.Fatalf("Failed to create WAL: %v", err)
-	}
-
-	// Write some records
-	records := []*Record{
-		NewRecord(OpSet, "key1", "value1"),
-		NewRecord(OpSet, "key2", "value2"),
-		NewRecord(OpDelete, "key1", ""),
-		NewRecord(OpSet, "key3", "value3"),
-	}
-
-	for _, record := range records {
-		if err := wal.Write(record); err != nil {
-			t.Fatalf("Failed to write record: %v", err)
+	wg.Go(func() {
+		for range 5 {
+			if err := w.Sync(); err != nil {
+				t.Errorf("Sync: %v", err)
+			}
+			if _, err := w.Rotate(); err != nil {
+				t.Errorf("Rotate: %v", err)
+			}
 		}
-	}
-
-	// Close WAL
-	if err := wal.Close(); err != nil {
-		t.Fatalf("Failed to close WAL: %v", err)
-	}
-
-	// Reopen and replay
-	wal, err = New(Options{Path: tmpDir, SyncMode: false})
-	if err != nil {
-		t.Fatalf("Failed to reopen WAL: %v", err)
-	}
-	defer wal.Close()
-
-	var replayed []*Record
-	err = wal.Replay(func(r *Record) error {
-		replayed = append(replayed, r)
-		return nil
 	})
-	if err != nil {
-		t.Fatalf("Failed to replay WAL: %v", err)
-	}
+	wg.Wait()
+	w.Close()
 
-	// Verify replayed records
-	if len(replayed) != len(records) {
-		t.Fatalf("Expected %d records, got %d", len(records), len(replayed))
-	}
-
-	for i, record := range records {
-		if replayed[i].Op != record.Op {
-			t.Errorf("Record %d: Op mismatch", i)
-		}
-		if replayed[i].Key != record.Key {
-			t.Errorf("Record %d: Key mismatch", i)
-		}
-		if replayed[i].Value != record.Value {
-			t.Errorf("Record %d: Value mismatch", i)
-		}
+	w, keys := mustOpen(t, dir, 1)
+	defer w.Close()
+	if len(keys) != writers*each {
+		t.Errorf("replayed %d records, want %d", len(keys), writers*each)
 	}
 }
 
-func TestWAL_Truncate(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	wal, err := New(Options{Path: tmpDir})
+func benchmarkAppend(b *testing.B, syncMode bool) {
+	w, err := Open(Options{Dir: b.TempDir(), FirstSeq: 1, SyncMode: syncMode}, nil)
 	if err != nil {
-		t.Fatalf("Failed to create WAL: %v", err)
+		b.Fatal(err)
 	}
-	defer wal.Close()
-
-	// Write records
-	for range 10 {
-		record := NewRecord(OpSet, "key", "value")
-		if err := wal.Write(record); err != nil {
-			t.Fatalf("Failed to write record: %v", err)
-		}
-	}
-
-	// Check size before truncate
-	sizeBefore, err := wal.Size()
-	if err != nil {
-		t.Fatalf("Failed to get WAL size: %v", err)
-	}
-	if sizeBefore == 0 {
-		t.Error("WAL size should not be 0 before truncate")
-	}
-
-	// Truncate
-	if err := wal.Truncate(); err != nil {
-		t.Fatalf("Failed to truncate WAL: %v", err)
-	}
-
-	// Check size after truncate
-	sizeAfter, err := wal.Size()
-	if err != nil {
-		t.Fatalf("Failed to get WAL size: %v", err)
-	}
-	if sizeAfter != 0 {
-		t.Errorf("WAL size should be 0 after truncate, got %d", sizeAfter)
-	}
-}
-
-func TestWAL_ReadAll(t *testing.T) {
-	tmpDir := t.TempDir()
-	walPath := filepath.Join(tmpDir, "kvlite.wal")
-
-	wal, err := New(Options{Path: tmpDir})
-	if err != nil {
-		t.Fatalf("Failed to create WAL: %v", err)
-	}
-
-	// Write records
-	expectedRecords := []*Record{
-		NewRecord(OpSet, "key1", "value1"),
-		NewRecord(OpSet, "key2", "value2"),
-		NewRecord(OpDelete, "key1", ""),
-	}
-
-	for _, record := range expectedRecords {
-		if err := wal.Write(record); err != nil {
-			t.Fatalf("Failed to write record: %v", err)
-		}
-	}
-	wal.Close()
-
-	// Read all
-	records, err := ReadAll(walPath)
-	if err != nil {
-		t.Fatalf("Failed to read all records: %v", err)
-	}
-
-	if len(records) != len(expectedRecords) {
-		t.Fatalf("Expected %d records, got %d", len(expectedRecords), len(records))
-	}
-
-	for i, record := range expectedRecords {
-		if records[i].Op != record.Op || records[i].Key != record.Key || records[i].Value != record.Value {
-			t.Errorf("Record %d mismatch", i)
-		}
-	}
-}
-
-func TestWAL_EmptyReplay(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	wal, err := New(Options{Path: tmpDir})
-	if err != nil {
-		t.Fatalf("Failed to create WAL: %v", err)
-	}
-	defer wal.Close()
-
-	// Replay on empty WAL should not error
-	count := 0
-	err = wal.Replay(func(r *Record) error {
-		count++
-		return nil
-	})
-
-	if err != nil {
-		t.Errorf("Replay on empty WAL should not error: %v", err)
-	}
-	if count != 0 {
-		t.Errorf("Expected 0 records, got %d", count)
-	}
-}
-
-func BenchmarkWAL_Write(b *testing.B) {
-	tmpDir := b.TempDir()
-	wal, _ := New(Options{Path: tmpDir, SyncMode: false})
-	defer wal.Close()
-
-	record := NewRecord(OpSet, "key", "value")
+	defer w.Close()
 	b.ResetTimer()
-
 	for i := 0; i < b.N; i++ {
-		_ = wal.Write(record)
+		if err := w.Append(set("key", "value")); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
-func BenchmarkWAL_WriteSync(b *testing.B) {
-	tmpDir := b.TempDir()
-	wal, _ := New(Options{Path: tmpDir, SyncMode: true})
-	defer wal.Close()
-
-	record := NewRecord(OpSet, "key", "value")
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		_ = wal.Write(record)
-	}
-}
+func BenchmarkWAL_Write(b *testing.B)     { benchmarkAppend(b, false) }
+func BenchmarkWAL_WriteSync(b *testing.B) { benchmarkAppend(b, true) }

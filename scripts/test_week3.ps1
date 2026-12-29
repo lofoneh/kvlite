@@ -86,21 +86,17 @@ Write-Host ""
 Write-Host "Test 3: Check Files" -ForegroundColor Cyan
 Write-Host "-------------------"
 
-if (Test-Path ".\data\kvlite.snapshot") {
-    $size = (Get-Item ".\data\kvlite.snapshot").Length
+if (Test-Path ".\data\kvlite.snap") {
+    $size = (Get-Item ".\data\kvlite.snap").Length
     Write-Host "✓ Snapshot exists: $size bytes" -ForegroundColor Green
-    
-    Write-Host ""
-    Write-Host "Snapshot preview:"
-    Get-Content ".\data\kvlite.snapshot" | Select-Object -First 10
 } else {
     Write-Host "✗ Snapshot not found!" -ForegroundColor Red
 }
 
 Write-Host ""
 
-if (Test-Path ".\data\kvlite.wal") {
-    $size = (Get-Item ".\data\kvlite.wal").Length
+if (Test-Path ".\data\kvlite-*.wal") {
+    $size = (Get-Item ".\data\kvlite-*.wal" | Measure-Object Length -Sum).Sum
     Write-Host "✓ WAL exists: $size bytes" -ForegroundColor Green
 } else {
     Write-Host "✗ WAL not found!" -ForegroundColor Red
