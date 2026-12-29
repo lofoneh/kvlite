@@ -181,7 +181,7 @@ func (t *TimeWindowCounter) IncrementDaily(name string) (int64, error) {
 func (t *TimeWindowCounter) GetHourlyCounts(name string, hours int) (map[string]int64, error) {
 	counts := make(map[string]int64)
 
-	for i := 0; i < hours; i++ {
+	for i := range hours {
 		hour := time.Now().Add(-time.Duration(i) * time.Hour).Format("2006010215")
 		key := fmt.Sprintf("%s:hourly:%s", name, hour)
 
@@ -208,7 +208,7 @@ func main() {
 
 	counter.Reset("demo:counter")
 
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		value, _ := counter.Increment("demo:counter")
 		fmt.Printf("   Increment: %d\n", value)
 	}
@@ -261,12 +261,12 @@ func main() {
 	timeCounter := &TimeWindowCounter{counter: counter}
 
 	// Track some events
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		count, _ := timeCounter.IncrementHourly("api:requests")
 		fmt.Printf("   API request %d (hourly total: %d)\n", i+1, count)
 	}
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		count, _ := timeCounter.IncrementDaily("user:signups")
 		fmt.Printf("   Signup %d (daily total: %d)\n", i+1, count)
 	}
@@ -280,7 +280,7 @@ func main() {
 	counter.Set("stats:revenue:today", 4599)
 
 	// Simulate new orders
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		counter.Increment("stats:orders:total")
 		counter.Increment("stats:orders:today")
 		// Add revenue (simulated)

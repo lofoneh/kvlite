@@ -174,7 +174,7 @@ func TestWAL_Truncate(t *testing.T) {
 	defer wal.Close()
 
 	// Write records
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		record := NewRecord(OpSet, "key", "value")
 		if err := wal.Write(record); err != nil {
 			t.Fatalf("Failed to write record: %v", err)

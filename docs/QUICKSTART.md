@@ -4,7 +4,7 @@ Get up and running with kvlite in under 5 minutes.
 
 ## Prerequisites
 
-- Go 1.21 or later
+- Go 1.27 or later
 - Make (optional, for build commands)
 
 ## Installation

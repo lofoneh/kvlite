@@ -413,7 +413,7 @@ func TestServer_SCAN(t *testing.T) {
 	defer h.close()
 
 	// Setup some keys
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		h.sendCommand(fmt.Sprintf("SET key%d value%d", i, i))
 	}
 
@@ -689,7 +689,7 @@ func TestServer_COMPACT(t *testing.T) {
 	defer h.close()
 
 	// Add some data first
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		h.sendCommand(fmt.Sprintf("SET key%d value%d", i, i))
 	}
 
@@ -707,7 +707,7 @@ func TestServer_ANALYZE(t *testing.T) {
 
 	// Generate some access
 	h.sendCommand("SET analytics_key value")
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		h.sendCommand("GET analytics_key")
 	}
 
@@ -725,7 +725,7 @@ func TestServer_HOTKEYS(t *testing.T) {
 	defer h.close()
 
 	// Generate access patterns
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		h.sendCommand("SET hotkey value")
 		h.sendCommand("GET hotkey")
 	}
@@ -859,11 +859,11 @@ func TestServer_ConcurrentOperations(t *testing.T) {
 	errors := make(chan error, 100)
 
 	// Run concurrent SET/GET operations
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				key := fmt.Sprintf("concurrent_%d_%d", id, j)
 				value := fmt.Sprintf("value_%d_%d", id, j)
 

@@ -14,7 +14,7 @@ Thank you for your interest in contributing to kvlite! This document provides gu
 
 ### Prerequisites
 
-- Go 1.21 or later
+- Go 1.27 or later
 - Make (optional, for build commands)
 - Git
 

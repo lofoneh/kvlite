@@ -249,7 +249,7 @@ func (t *Tracker) DetectAnomalies() []string {
 }
 
 // GetGlobalStats returns overall statistics
-func (t *Tracker) GetGlobalStats() map[string]interface{} {
+func (t *Tracker) GetGlobalStats() map[string]any {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -260,7 +260,7 @@ func (t *Tracker) GetGlobalStats() map[string]interface{} {
 		readWriteRatio = float64(t.totalReads)
 	}
 
-	return map[string]interface{}{
+	return map[string]any{
 		"total_keys":       len(t.stats),
 		"total_reads":      t.totalReads,
 		"total_writes":     t.totalWrites,

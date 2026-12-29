@@ -570,7 +570,7 @@ func (e *Engine) ForceCompact() error {
 }
 
 // CompactionStats returns statistics about compaction state
-func (e *Engine) CompactionStats() map[string]interface{} {
+func (e *Engine) CompactionStats() map[string]any {
 	// Read immutable config fields without lock (set once during init, never change)
 	enableAnalytics := e.enableAnalytics
 	analyticsTracker := e.analytics
@@ -585,7 +585,7 @@ func (e *Engine) CompactionStats() map[string]interface{} {
 	walSize, _ := e.wal.Size()
 	ttlStats := e.ttlManager.Stats()
 
-	stats := map[string]interface{}{
+	stats := map[string]any{
 		"wal_entries":       walEntryCount,
 		"wal_size":          walSize,
 		"max_wal_entries":   maxWALEntries,
