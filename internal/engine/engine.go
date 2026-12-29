@@ -7,7 +7,9 @@ import (
 	"io"
 	"iter"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -100,7 +102,7 @@ func New(opts Options) (*Engine, error) {
 		log.Println("Analytics enabled")
 	}
 
-	if err := os.MkdirAll(opts.WALPath, 0755); err != nil {
+	if err := os.MkdirAll(opts.WALPath, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create data directory: %w", err)
 	}
 	lock, err := fsutil.LockDir(opts.WALPath)
@@ -276,10 +278,7 @@ func expiryAfter(ttl time.Duration) int64 {
 
 // Set stores a key-value pair and writes to WAL. Any existing TTL is removed.
 func (e *Engine) Set(key, value string) error {
-	if e.enableAnalytics && e.analytics != nil {
-		e.analytics.RecordWrite(key)
-		e.trackRequestRate()
-	}
+	e.recordWrite(key)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -305,13 +304,27 @@ func (e *Engine) Get(key string) (string, bool) {
 	return value, ok
 }
 
+// GetMany returns the entries of several keys at the same moment. They are nil
+// for keys that don't exist.
+func (e *Engine) GetMany(keys []string) []*store.Entry {
+	entries := e.store.GetMany(keys)
+	if e.AnalyticsEnabled() {
+		for i, entry := range entries {
+			if entry != nil {
+				e.analytics.RecordRead(keys[i])
+			} else {
+				e.analytics.RecordMiss()
+			}
+			e.trackRequestRate()
+		}
+	}
+	return entries
+}
+
 // SetWithTTL stores a key-value pair with TTL and writes to WAL.
 // The TTL is encoded into the WAL record so it survives restarts and compaction.
 func (e *Engine) SetWithTTL(key, value string, ttl time.Duration) error {
-	if e.enableAnalytics && e.analytics != nil {
-		e.analytics.RecordWrite(key)
-		e.trackRequestRate()
-	}
+	e.recordWrite(key)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -319,9 +332,78 @@ func (e *Engine) SetWithTTL(key, value string, ttl time.Duration) error {
 	return e.put(key, value, expiryAfter(ttl))
 }
 
+// SetMany stores the pairs key, value, key, value, ... without TTL. Others see
+// either all of the changes or none, also after a crash.
+func (e *Engine) SetMany(pairs []string) error {
+	ops := make([]record.Op, 0, len(pairs)/2)
+	entries := make([]store.KeyEntry, 0, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		key, value := pairs[i], pairs[i+1]
+		ops = append(ops, record.Op{Kind: record.Set, Key: key, Value: value})
+		entries = append(entries, store.KeyEntry{Key: key, Entry: store.NewEntry(value)})
+		e.recordWrite(key)
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.wal.Append(ops...); err != nil {
+		return err
+	}
+	e.store.SetMany(entries)
+	return nil
+}
+
+// Condition decides whether a change is made, given the current entry of the
+// key, or nil if there is none.
+type Condition func(current *store.Entry) bool
+
+// Conditions
+func IfMissing(current *store.Entry) bool { return current == nil }
+func IfExists(current *store.Entry) bool  { return current != nil }
+func IfValue(value string) Condition {
+	return func(current *store.Entry) bool { return current != nil && current.Value == value }
+}
+func IfNotValue(value string) Condition {
+	return func(current *store.Entry) bool { return current == nil || current.Value != value }
+}
+
+// SetOptions are the options of SetIf
+type SetOptions struct {
+	If        Condition // nil means always
+	ExpiresAt int64     // Unix nanoseconds, 0 means never
+	KeepTTL   bool      // keep the expiration of the current entry instead
+}
+
+// SetIf stores a value if a condition is met. Nothing can change the key in
+// between. It returns the entry before the change, or nil if there was none.
+func (e *Engine) SetIf(key, value string, opts SetOptions) (old *store.Entry, stored bool, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	old, _ = e.store.GetEntry(key)
+	if opts.If != nil && !opts.If(old) {
+		return old, false, nil
+	}
+	expiresAt := opts.ExpiresAt
+	if opts.KeepTTL && old != nil {
+		expiresAt = old.ExpiresAt
+	}
+	if err := e.put(key, value, expiresAt); err != nil {
+		return old, false, err
+	}
+	e.recordWrite(key)
+	return old, true, nil
+}
+
 // Expire sets the TTL of an existing key and writes to WAL.
 // Returns false if the key doesn't exist.
 func (e *Engine) Expire(key string, ttl time.Duration) (bool, error) {
+	return e.ExpireAt(key, expiryAfter(ttl))
+}
+
+// ExpireAt sets when an existing key expires (Unix nanoseconds, 0 means never).
+// A key whose time has passed is deleted. Returns false if there is no such key.
+func (e *Engine) ExpireAt(key string, expiresAt int64) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -329,20 +411,17 @@ func (e *Engine) Expire(key string, ttl time.Duration) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	if err := e.setExpiry(key, entry, expiryAfter(ttl)); err != nil {
-		return false, err
+	if expiresAt != 0 && expiresAt <= time.Now().UnixNano() {
+		return true, e.remove(key)
 	}
-	return true, nil
+	return true, e.setExpiry(key, entry, expiresAt)
 }
 
 // IncrBy atomically adjusts the integer value of key by delta and returns the
 // new value. Missing keys are treated as 0. Non-integer values return an error.
 // An existing TTL is kept.
 func (e *Engine) IncrBy(key string, delta int64) (int64, error) {
-	if e.enableAnalytics && e.analytics != nil {
-		e.analytics.RecordWrite(key)
-		e.trackRequestRate()
-	}
+	e.recordWrite(key)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -369,10 +448,7 @@ func (e *Engine) IncrBy(key string, delta int64) (int64, error) {
 // Append atomically appends suffix to the value at key and returns the new
 // total length. Missing keys start from "". An existing TTL is kept.
 func (e *Engine) Append(key, suffix string) (int, error) {
-	if e.enableAnalytics && e.analytics != nil {
-		e.analytics.RecordWrite(key)
-		e.trackRequestRate()
-	}
+	e.recordWrite(key)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -431,23 +507,63 @@ func (e *Engine) Scan(cursor int, pattern string, count int) (int, []string) {
 	return e.store.Scan(cursor, pattern, count)
 }
 
+// remove logs and applies the deletion of keys. The caller must hold e.mu.
+func (e *Engine) remove(keys ...string) error {
+	ops := make([]record.Op, len(keys))
+	for i, key := range keys {
+		ops[i] = record.Op{Kind: record.Delete, Key: key}
+	}
+	if err := e.wal.Append(ops...); err != nil {
+		return err
+	}
+	e.store.DeleteMany(keys)
+	if e.analytics != nil {
+		for _, key := range keys {
+			e.analytics.RemoveKey(key)
+		}
+	}
+	return nil
+}
+
 // Delete removes a key-value pair and writes to WAL
 func (e *Engine) Delete(key string) (bool, error) {
+	old, err := e.DeleteIf(key, nil)
+	return old != nil && err == nil, err
+}
+
+// DeleteIf removes a key if a condition is met, or always if it is nil. Nothing
+// can change the key in between. It returns the deleted entry, or nil if
+// nothing was deleted.
+func (e *Engine) DeleteIf(key string, cond Condition) (*store.Entry, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if _, exists := e.store.GetEntry(key); !exists {
-		return false, nil
+	entry, ok := e.store.GetEntry(key)
+	if !ok || cond != nil && !cond(entry) {
+		return nil, nil
 	}
+	if err := e.remove(key); err != nil {
+		return nil, err
+	}
+	return entry, nil
+}
 
-	if err := e.wal.Append(record.Op{Kind: record.Delete, Key: key}); err != nil {
-		return false, err
+// DeleteMany removes several keys and returns how many of them existed. Others
+// see either all of the changes or none, also after a crash.
+func (e *Engine) DeleteMany(keys []string) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	found := make(map[string]struct{}, len(keys)) // a key can be given twice
+	for _, key := range keys {
+		if _, ok := e.store.GetEntry(key); ok {
+			found[key] = struct{}{}
+		}
 	}
-	e.store.Delete(key)
-	if e.analytics != nil {
-		e.analytics.RemoveKey(key)
+	if len(found) == 0 {
+		return 0, nil
 	}
-	return true, nil
+	return len(found), e.remove(slices.Collect(maps.Keys(found))...)
 }
 
 // Clear removes all keys and writes to WAL
@@ -652,6 +768,14 @@ func (e *Engine) CompactionStats() map[string]any {
 	}
 
 	return stats
+}
+
+// recordWrite updates the access statistics
+func (e *Engine) recordWrite(key string) {
+	if e.AnalyticsEnabled() {
+		e.analytics.RecordWrite(key)
+		e.trackRequestRate()
+	}
 }
 
 // trackRequestRate tracks request rate for smart scheduling.

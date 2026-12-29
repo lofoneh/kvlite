@@ -11,6 +11,7 @@ function newClient() {
       port: config.kvlite.port,
       connectTimeout: config.kvlite.connectionTimeout,
     },
+    password: config.kvlite.password,
     // While kvlite is down, fail requests at once instead of keeping them
     // waiting. The client reconnects on its own.
     disableOfflineQueue: true,

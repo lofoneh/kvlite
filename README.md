@@ -15,6 +15,8 @@ A fast, lightweight in-memory key-value store written in Go with persistence, TT
 - **Snapshots**: Point-in-time snapshots for efficient compaction
 - **Analytics**: Track access patterns, detect hot keys, suggest TTLs
 - **Redis Protocol**: Works with `redis-cli` and Redis client libraries
+- **Atomic Operations**: Compare-and-set, compare-and-delete, and all-or-nothing changes to many keys
+- **Security**: Password and TLS
 - **Zero Dependencies**: Pure Go standard library
 
 ## Quick Start
@@ -55,10 +57,11 @@ make build
 
 ```bash
 docker build -t kvlite .
-docker run -p 6380:6380 -v kvlite-data:/app/data kvlite
+docker run -p 127.0.0.1:6380:6380 -v kvlite-data:/app/data kvlite
 ```
 
-The named volume keeps your data when the container is removed.
+The named volume keeps your data when the container is removed. Before you let other
+machines connect, set a password. See [Security](docs/SECURITY.md).
 
 ## Commands
 
@@ -67,8 +70,12 @@ The named volume keeps your data when the container is removed.
 | Command | Description | Example |
 |---------|-------------|---------|
 | `SET key value` | Store a value | `SET name Alice` |
+| `SET key value NX EX seconds` | Store a value that expires, if there is none | `SET lock me NX EX 30` |
+| `SET key value IFEQ old` | Store a value if the current one is `old` | `SET name Bob IFEQ Alice` |
 | `GET key` | Retrieve a value | `GET name` |
 | `DEL key ...` | Delete keys | `DEL name` |
+| `DELEX key IFEQ value` | Delete a key if it has this value | `DELEX lock IFEQ me` |
+| `GETDEL key` | Retrieve a value and delete it | `GETDEL token` |
 | `EXISTS key` | Check if key exists | `EXISTS name` |
 | `KEYS pattern` | List keys matching pattern | `KEYS user:*` |
 | `SCAN cursor` | List keys in small steps | `SCAN 0 MATCH user:*` |
@@ -79,8 +86,11 @@ The named volume keeps your data when the container is removed.
 |---------|-------------|---------|
 | `SETEX key seconds value` | Set with expiration | `SETEX session 3600 data` |
 | `EXPIRE key seconds` | Set TTL on existing key | `EXPIRE name 60` |
+| `EXPIREAT key time` | Expire at a Unix time | `EXPIREAT name 1798761600` |
 | `TTL key` | Get remaining TTL | `TTL session` |
 | `PERSIST key` | Remove TTL | `PERSIST session` |
+
+`PSETEX`, `PEXPIRE`, `PEXPIREAT` and `PTTL` do the same in milliseconds.
 
 ### Batch Operations
 
@@ -137,6 +147,9 @@ The named volume keeps your data when the container is removed.
   --host 0.0.0.0 \
   --port 6380 \
   --max-connections 1000 \
+  --idle-timeout 5m \
+  --password-file ./password \
+  --tls-cert ./cert.pem --tls-key ./key.pem \
   --wal-path ./data \
   --sync-mode \
   --enable-analytics
@@ -149,6 +162,9 @@ The named volume keeps your data when the container is removed.
 | `KVLITE_HOST` | Bind address | `localhost` |
 | `KVLITE_PORT` | Listen port | `6380` |
 | `KVLITE_MAX_CONNECTIONS` | Connection limit (0=unlimited) | `0` |
+| `KVLITE_PASSWORD` | Password that clients must send | none |
+| `KVLITE_TLS_CERT` | Certificate file (PEM) | none |
+| `KVLITE_TLS_KEY` | Private key file (PEM) | none |
 
 ## Architecture
 
@@ -228,6 +244,7 @@ BenchmarkServer_GETPipelined    1107 ns/op    57 B/op    5 allocs/op   (TCP)
 
 - [Quick Start Guide](docs/QUICKSTART.md)
 - [API Reference](docs/API_REFERENCE.md)
+- [Security](docs/SECURITY.md) - Password, TLS and connection limits
 - [Storage](docs/STORAGE.md) - Files, durability, backups and upgrading
 - [Testing Guide](docs/TESTING.md)
 - [Changelog](docs/CHANGELOG.md)

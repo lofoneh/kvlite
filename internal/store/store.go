@@ -68,6 +68,29 @@ func (s *Store) SetWithExpiry(key, value string, expiresAt int64) {
 	s.put(key, &Entry{Value: value, ExpiresAt: expiresAt})
 }
 
+// SetMany stores several entries. Others see either all of them or none.
+func (s *Store) SetMany(entries []KeyEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range entries {
+		s.put(e.Key, e.Entry)
+	}
+}
+
+// GetMany returns the entries of several keys at the same moment. They are nil
+// for keys that do not exist.
+func (s *Store) GetMany(keys []string) []*Entry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entries := make([]*Entry, len(keys))
+	for i, key := range keys {
+		if entry, ok := (*s.bucket(key))[key]; ok && !entry.IsExpired() {
+			entries[i] = entry
+		}
+	}
+	return entries
+}
+
 // SetExpiry changes when a key expires (Unix nanoseconds, 0 means never), even
 // if it has expired already. It does nothing if the key isn't there.
 func (s *Store) SetExpiry(key string, expiresAt int64) {
@@ -126,6 +149,15 @@ func (s *Store) Delete(key string) bool {
 	_, existed := b[key]
 	delete(b, key)
 	return existed
+}
+
+// DeleteMany removes several keys. Others see either all of them or none.
+func (s *Store) DeleteMany(keys []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, key := range keys {
+		delete(*s.bucket(key), key)
+	}
 }
 
 // TTL returns the remaining time to live for a key

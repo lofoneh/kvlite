@@ -108,8 +108,9 @@ func (c *testConn) do(command string) any {
 }
 
 type (
-	list = []any
-	step struct {
+	list  = []any
+	about int64 // matches integers that differ by up to 2
+	step  struct {
 		command string
 		want    any
 	}
@@ -118,6 +119,8 @@ type (
 func TestCommands(t *testing.T) {
 	const wrongArgs = "ERR wrong number of arguments for '%s' command"
 	const overflow = resp.Error("ERR increment or decrement would overflow")
+	badExpiry := func(name string) resp.Error { return resp.Error("ERR invalid expire time in '" + name + "' command") }
+	inAnHour := time.Now().Add(time.Hour).Unix()
 	badArgs := func(name string) resp.Error { return resp.Error(fmt.Sprintf(wrongArgs, name)) }
 
 	tests := map[string][]step{
@@ -147,18 +150,44 @@ func TestCommands(t *testing.T) {
 			{"EXPIRE k 120", int64(1)}, {"TTL k", int64(120)},
 			{"EXPIRE missing 60", int64(0)}, {"TTL missing", int64(-2)}, {"PERSIST missing", int64(0)},
 			{"SET k v", "OK"}, {"TTL k", int64(-1)},
-			{"SETEX k x new", errNotInteger}, {"SETEX k 0 new", resp.Error("ERR invalid expire time")},
-			{"SETEX k -5 new", resp.Error("ERR invalid expire time")},
+			{"SETEX k x new", errNotInteger}, {"SETEX k 0 new", badExpiry("setex")}, {"PSETEX k -5 new", badExpiry("psetex")},
 			// These would overflow when converted to nanoseconds
-			{"SETEX k 9223372036854775807 new", resp.Error("ERR invalid expire time")},
-			{"EXPIRE k 9300000000", resp.Error("ERR invalid expire time")},
-			{"GET k", "v"}, {"TTL k", int64(-1)},
+			{"SETEX k 9223372036854775807 new", badExpiry("setex")}, {"EXPIRE k 9300000000", badExpiry("expire")},
+			{"PEXPIREAT k 9223372036854775807", badExpiry("pexpireat")},
+			{"GET k", "v"}, {"TTL k", int64(-1)}, {"PTTL k", int64(-1)}, {"PTTL missing", int64(-2)},
+			{"PSETEX k 60400 v", "OK"}, {"TTL k", int64(60)},
+			{"PEXPIRE k 90000", int64(1)}, {"TTL k", int64(90)}, {fmt.Sprintf("EXPIREAT k %d", inAnHour), int64(1)}, {"TTL k", about(3600)},
+			// Not in the future: the key is deleted
+			{"EXPIRE k 0", int64(1)}, {"EXISTS k", int64(0)}, {"EXPIRE k 0", int64(0)},
+			{"SET k v", "OK"}, {"EXPIRE k -9223372036854775808", int64(1)}, {"EXISTS k", int64(0)},
+			{"SET k v", "OK"}, {"PEXPIREAT k 1000", int64(1)}, {"EXISTS k", int64(0)},
+		},
+		"SET options": {
+			{"SET k 1 XX", nil}, {"SET k 1 NX", "OK"}, {"SET k 2 nx", nil}, {"GET k", "1"}, {"SET k 2 xx", "OK"}, {"GET k", "2"},
+			{"SET k 3 GET", "2"}, {"SET k 4 NX GET", "3"}, {"GET k", "3"}, {"SET new 1 GET", nil}, {"GET new", "1"},
+			{"SET k 4 IFEQ x", nil}, {"SET k 4 IFEQ 3", "OK"}, {"SET k 5 IFNE 4", nil}, {"SET k 5 IFNE x", "OK"}, {"GET k", "5"},
+			{"SET none 1 IFEQ x", nil}, {"EXISTS none", int64(0)}, {"SET none 1 IFNE x", "OK"},
+			{"SET k v EX 100", "OK"}, {"TTL k", int64(100)}, {"SET k v IFEQ v PX 50000", "OK"}, {"TTL k", int64(50)},
+			{"SET k w KEEPTTL", "OK"}, {"TTL k", int64(50)}, {"SET k 1 NX EX 10", nil}, {"TTL k", int64(50)},
+			{fmt.Sprintf("SET k v EXAT %d", inAnHour), "OK"}, {"TTL k", about(3600)},
+			{fmt.Sprintf("SET k v PXAT %d000 XX GET", inAnHour), "v"}, {"TTL k", about(3600)},
+			{"SET k v", "OK"}, {"TTL k", int64(-1)}, {"SET k new KEEPTTL", "OK"}, {"TTL k", int64(-1)},
+			{"SET k v EXAT 1", "OK"}, {"GET k", nil}, {"SET k v", "OK"},
+			{"SET k x NX XX", errSyntax}, {"SET k x IFEQ v XX", errSyntax}, {"SET k x EX 10 PX 10", errSyntax}, {"SET k x EX 10 KEEPTTL", errSyntax},
+			{"SET k x EX", errSyntax}, {"SET k x IFEQ", errSyntax}, {"SET k x EX NX", errNotInteger}, {"SET k x EX 0", badExpiry("set")},
+			{"SET k x PX -1", badExpiry("set")}, {"SET k x EX 9223372036854775807", badExpiry("set")}, {"GET k", "v"},
+		},
+		"conditional": {
+			{"SETNX k 1", int64(1)}, {"SETNX k 2", int64(0)}, {"GET k", "1"},
+			{"DELEX k IFEQ 2", int64(0)}, {"DELEX k IFNE 1", int64(0)}, {"DELEX k ifeq 1", int64(1)}, {"DELEX k IFEQ 1", int64(0)},
+			{"DELEX k IFNE 1", int64(0)}, {"SET k 1", "OK"}, {"DELEX k", int64(1)}, {"DELEX k IFEQ", badArgs("delex")}, {"DELEX k WHERE 1", errSyntax},
+			{"SET k 1", "OK"}, {"GETDEL k", "1"}, {"GETDEL k", nil},
 		},
 		"many keys": {
 			{"MSET a 1 b 2 c 3", "OK"}, {"MGET a missing c", list{"1", nil, "3"}},
 			{"MSET a 1 b", badArgs("mset")}, {"MGET", badArgs("mget")},
 			{"EXISTS a", int64(1)}, {"EXISTS a b missing a", int64(3)},
-			{"DEL a missing", int64(1)}, {"GET a", nil}, {"DEL a", int64(0)},
+			{"DEL a missing", int64(1)}, {"GET a", nil}, {"DEL a", int64(0)}, {"MSET a 1 a 2", "OK"}, {"GET a", "2"}, {"DEL a a", int64(1)},
 			{"DELETE b", int64(1)}, {"SET b 1", "OK"}, {"MDEL b c", int64(2)},
 			{"SET a 1", "OK"}, {"UNLINK a", int64(1)}, {"DBSIZE", int64(0)},
 		},
@@ -186,6 +215,8 @@ func TestCommands(t *testing.T) {
 			{"CLIENT SETINFO LIB-NAME go-redis", "OK"},
 			{"HELLO 4", resp.Error("NOPROTO unsupported protocol version")},
 			{"HELLO 3 SETNAME", errSyntax}, {"GET missing", nil}, // still version 2
+			{"AUTH x", resp.Error("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")},
+			{"AUTH default x", "OK"}, {"AUTH other x", errWrongPass}, // as in Redis
 			{"COMMAND DOCS", list{}}, {"COMMAND COUNT", int64(len(commands))},
 		},
 		"server": {
@@ -215,7 +246,13 @@ func TestCommands(t *testing.T) {
 			c.t = t
 			defer c.Close()
 			for _, s := range steps {
-				if got := c.do(s.command); !reflect.DeepEqual(got, s.want) {
+				got := c.do(s.command)
+				if want, ok := s.want.(about); ok {
+					if n, ok := got.(int64); ok && n >= int64(want)-2 && n <= int64(want)+2 {
+						continue
+					}
+				}
+				if !reflect.DeepEqual(got, s.want) {
 					t.Errorf("%s\n got %#v\nwant %#v", s.command, got, s.want)
 				}
 			}

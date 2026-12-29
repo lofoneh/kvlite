@@ -50,7 +50,7 @@ type Info struct {
 // and on disk, so a crash at any point leaves one of the two.
 func Write(dir string, info Info, ops iter.Seq[record.Op]) (err error) {
 	temp := filepath.Join(dir, tempName)
-	file, err := os.Create(temp)
+	file, err := os.OpenFile(temp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create snapshot: %w", err)
 	}

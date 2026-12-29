@@ -31,7 +31,7 @@ make build
 docker build -t kvlite .
 
 # Run container (the named volume keeps data when the container is removed)
-docker run -p 6380:6380 -v kvlite-data:/app/data kvlite
+docker run -p 127.0.0.1:6380:6380 -v kvlite-data:/app/data kvlite
 ```
 
 ## Connect to the Server
@@ -129,7 +129,7 @@ OK
 ## Working with TTL (Time-To-Live)
 
 ```
-> SETEX session 60 user123        # expires after 60 seconds
+> SET session user123 EX 60       # expires after 60 seconds
 OK
 > TTL session
 (integer) 58
@@ -139,6 +139,17 @@ OK
 (integer) 1
 > TTL session                     # -1: no TTL, -2: no such key
 (integer) -1
+```
+
+## Changing a Value Only If ...
+
+```
+> SET job:7 worker-1 NX           # only if there is no value yet
+OK
+> SET job:7 worker-2 NX
+(nil)
+> SET job:7 done IFEQ worker-1    # only if this is the current value
+OK
 ```
 
 ## Many Keys at Once
@@ -192,6 +203,14 @@ PONG
 
 ```bash
 ./bin/kvlite --enable-analytics=false
+```
+
+### Accept Connections from Other Machines
+
+Set a password first. [Security](SECURITY.md) explains this, and how to use TLS.
+
+```bash
+./bin/kvlite --host 0.0.0.0 --password-file ./password
 ```
 
 ### Custom Data Directory

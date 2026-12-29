@@ -11,6 +11,7 @@ export const config = {
   kvlite: {
     host: process.env.KVLITE_HOST || 'localhost',
     port: parseInt(process.env.KVLITE_PORT || '6380', 10),
+    password: process.env.KVLITE_PASSWORD || undefined,
     connectionTimeout: 5000,
   },
 

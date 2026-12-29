@@ -137,7 +137,7 @@ func Open(opts Options, apply func(record.Op) error) (*WAL, error) {
 	}
 
 	path := segmentPath(opts.Dir, seqs[len(seqs)-1])
-	file, err := os.OpenFile(path, os.O_RDWR, 0644)
+	file, err := os.OpenFile(path, os.O_RDWR, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open WAL: %w", err)
 	}
@@ -155,7 +155,7 @@ func encodeHeader(seq uint64) []byte {
 // createSegment creates a segment, or replaces one that has no header yet, and
 // makes sure it survives a power failure.
 func createSegment(dir string, seq uint64) (*os.File, error) {
-	file, err := os.OpenFile(segmentPath(dir, seq), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	file, err := os.OpenFile(segmentPath(dir, seq), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create WAL segment: %w", err)
 	}
@@ -180,7 +180,7 @@ func readSegment(dir string, seq uint64, last bool, apply func(record.Op) error)
 	path := segmentPath(dir, seq)
 	seg := segment{seq: seq, size: headerSize}
 
-	file, err := os.OpenFile(path, os.O_RDWR, 0644)
+	file, err := os.OpenFile(path, os.O_RDWR, 0600)
 	if err != nil {
 		return seg, fmt.Errorf("failed to open WAL: %w", err)
 	}

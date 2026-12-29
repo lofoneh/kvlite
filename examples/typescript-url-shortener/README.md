@@ -122,10 +122,10 @@ Response:
 
 | Command | Usage |
 |---------|-------|
-| `SETEX` | Store URL mappings and click counters with TTL |
+| `SET ... NX EX` | Store URL mappings with TTL, unless the code is taken |
+| `SETEX` | Store click counters with TTL |
 | `GET` | Retrieve URL data |
 | `DEL` | Remove URLs |
-| `EXISTS` | Check for code collisions |
 | `INCR` | Atomic click counting |
 | `TTL` | Check remaining expiration |
 | `EXPIRE` | Delete old rate limit counters |
@@ -154,7 +154,7 @@ Response headers:
 POST /shorten ──> Rate Limiter ──> URL Service ──> KVLite
                       |                 |
                       v                 v
-                 INCR counter      SETEX url:{code}
+                 INCR counter      SET url:{code} NX EX
                                    SETEX clicks:{code}
 
 GET /:code ──────────────────────> URL Service ──> KVLite
@@ -175,6 +175,7 @@ Environment variables (`.env`):
 | `BASE_URL` | http://localhost:3000 | Base URL for short links |
 | `KVLITE_HOST` | localhost | KVLite server host |
 | `KVLITE_PORT` | 6380 | KVLite server port |
+| `KVLITE_PASSWORD` | | KVLite password, if the server has one |
 | `RATE_LIMIT_ENABLED` | true | Enable rate limiting |
 | `RATE_LIMIT_MAX_REQUESTS` | 100 | Max requests per window |
 | `RATE_LIMIT_WINDOW_SECONDS` | 60 | Rate limit window |

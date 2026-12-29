@@ -52,11 +52,20 @@ func (e Error) Error() string { return string(e) }
 type Reader struct {
 	r    *bufio.Reader
 	args []string
+
+	// Limits for commands
+	maxSize, maxArgs int
 }
 
 // NewReader returns a Reader that reads from r
 func NewReader(r io.Reader) *Reader {
-	return &Reader{r: bufio.NewReaderSize(r, bufferSize)}
+	return &Reader{r: bufio.NewReaderSize(r, bufferSize), maxSize: MaxCommandSize, maxArgs: MaxArgs}
+}
+
+// SetLimits changes the largest size and number of arguments of a command from
+// the defaults, MaxCommandSize and MaxArgs.
+func (r *Reader) SetLimits(size, args int) {
+	r.maxSize, r.maxArgs = size, args
 }
 
 // Buffered returns the number of bytes that were received but not read yet
@@ -96,7 +105,7 @@ func (r *Reader) ReadCommand() ([]string, error) {
 }
 
 func (r *Reader) readArray() error {
-	count, err := r.readLength("invalid multibulk length", MaxArgs)
+	count, err := r.readLength("invalid multibulk length", r.maxArgs)
 	if err != nil {
 		return err
 	}
@@ -109,14 +118,14 @@ func (r *Reader) readArray() error {
 		if prefix != '$' {
 			return ProtocolError("expected '$', got " + strconv.QuoteToASCII(string(rune(prefix))))
 		}
-		n, err := r.readLength("invalid bulk length", MaxCommandSize)
+		n, err := r.readLength("invalid bulk length", r.maxSize)
 		if err != nil {
 			return err
 		}
 		if n < 0 {
 			return ProtocolError("invalid bulk length")
 		}
-		if size += n + argOverhead; size > MaxCommandSize {
+		if size += n + argOverhead; size > r.maxSize {
 			return ProtocolError("command is too large")
 		}
 		arg, err := r.readBulk(n)
