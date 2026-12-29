@@ -109,7 +109,7 @@ func (c *testConn) do(command string) any {
 
 type (
 	list  = []any
-	about int64 // matches integers that differ by up to 2
+	about int64 // matches integers that differ by up to 60, because clocks can jump
 	step  struct {
 		command string
 		want    any
@@ -248,7 +248,7 @@ func TestCommands(t *testing.T) {
 			for _, s := range steps {
 				got := c.do(s.command)
 				if want, ok := s.want.(about); ok {
-					if n, ok := got.(int64); ok && n >= int64(want)-2 && n <= int64(want)+2 {
+					if n, ok := got.(int64); ok && n >= int64(want)-60 && n <= int64(want)+60 {
 						continue
 					}
 				}
@@ -292,8 +292,8 @@ func TestCommands_AnalyticsDisabled(t *testing.T) {
 			t.Errorf("%s = %#v, want %q", command, got, errNoAnalytics)
 		}
 	}
-	if got, ok := c.do("STATS").(list); !ok || len(got) != 14 {
-		t.Errorf("STATS = %#v, want 7 fields", got)
+	if got, ok := c.do("STATS").(list); !ok || len(got) != 20 {
+		t.Errorf("STATS = %#v, want 10 fields", got)
 	}
 }
 

@@ -6,11 +6,13 @@ import (
 )
 
 // Entry represents a value with optional TTL. Entries are replaced, never
-// modified in place, so a pointer returned by GetEntry is safe to read
-// without holding the store lock.
+// modified in place, so the exported fields of a pointer returned by GetEntry
+// are safe to read without holding the store lock.
 type Entry struct {
 	Value     string
 	ExpiresAt int64 // Unix nanoseconds, 0 means no expiration
+
+	lastUsed uint64 // value of Store.clock. Needs the store lock.
 }
 
 // NewEntry creates a new entry without TTL

@@ -542,7 +542,8 @@ Get information about the server, in the format Redis uses.
 INFO [section ...]
 ```
 
-The sections are `server`, `clients`, `persistence`, `stats` and `keyspace`.
+The sections are `server`, `clients`, `memory`, `persistence`, `stats` and
+`keyspace`.
 `redis_version` is the version of Redis that clients should treat kvlite as;
 kvlite's own version is in `kvlite_version`.
 
@@ -554,6 +555,11 @@ redis_mode:standalone
 kvlite_version:0.7.0
 ...
 ```
+
+`used_memory` in the `memory` section is an estimate of what keys and values need,
+in bytes. This is what `--max-memory` limits. `used_memory_rss` is the memory of the
+whole process. `evicted_keys` in the `stats` section counts the keys that were
+removed because of the limit since the server started.
 
 ---
 
@@ -568,10 +574,12 @@ analytics is enabled.
  2) (integer) 5
  3) "connections"
  4) (integer) 1
- 5) "wal_size"
- 6) (integer) 2048
- 7) "wal_entries"
- 8) (integer) 15
+ 5) "memory"
+ 6) (integer) 720
+ 7) "memory_limit"
+ 8) (integer) 536870912
+ 9) "evicted"
+10) (integer) 0
 ...
 ```
 
@@ -623,8 +631,9 @@ Get configuration values. Settings can't be changed while the server runs.
 CONFIG GET parameter [parameter ...]
 ```
 
-The parameters are `host`, `port` and `max_connections`. For Redis tools there
-are also `maxclients`, `appendonly` and `save`.
+The parameters are `host`, `port`, `max_connections`, `maxmemory` (in bytes, 0 means
+unlimited) and `maxmemory-policy`. For Redis tools there are also `maxclients`,
+`appendonly` and `save`.
 
 **Returns:** Names and values. Unknown parameters are left out.
 
@@ -728,6 +737,7 @@ ANOMALIES
 | `ERR syntax error` | Unknown or incomplete options |
 | `ERR value is not an integer or out of range` | A number was expected |
 | `ERR invalid expire time in 'x' command` | The time isn't positive, or is over 100 years away |
+| `OOM command not allowed when used memory > 'maxmemory'.` | The [memory limit](../README.md#memory-limit) was reached and `--eviction-policy` is `noeviction`, or the command alone needs more than the limit |
 | `NOAUTH Authentication required.` | The server has a password. Use [`AUTH`](#auth) first. |
 | `WRONGPASS ...` | The user name or password is wrong |
 | `ERR max number of clients reached` | The connection limit was reached. The connection is closed. |

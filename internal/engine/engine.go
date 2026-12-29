@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"iter"
 	"log"
 	"maps"
 	"os"
@@ -43,10 +42,16 @@ type Engine struct {
 	analytics        *analytics.Tracker
 	scheduler        *analytics.SmartScheduler
 	mu               sync.Mutex
+	ops              []record.Op // reused by put
 	compactMu        sync.Mutex
 	compactionTicker *time.Ticker
 	stopCompaction   chan struct{}
 	compactionWG     sync.WaitGroup
+
+	// Memory limit
+	maxMemory  int64
+	noEviction bool
+	evicted    atomic.Int64 // number of keys removed to stay below the limit
 
 	// Compaction thresholds
 	maxWALEntries int64
@@ -67,7 +72,12 @@ type Options struct {
 	CompactionInterval time.Duration // How often to check for compaction (default: 1 minute)
 	TTLCheckInterval   time.Duration // How often to check for expired keys (default: 1 second)
 	EnableAnalytics    bool          // Enable AI-powered analytics and smart scheduling
+	MaxMemory          int64         // Most memory that keys and values may use, in bytes (0 = unlimited)
+	NoEviction         bool          // At MaxMemory, refuse writes instead of removing the least recently used keys
 }
+
+// ErrOutOfMemory is returned by writes that need more memory than MaxMemory
+var ErrOutOfMemory = errors.New("not enough memory")
 
 // New creates a new Engine and recovers from snapshot + WAL if they exist.
 // Data files of kvlite 0.5 and 0.6 are imported.
@@ -97,7 +107,8 @@ func New(opts Options) (*Engine, error) {
 	var analyticsTracker *analytics.Tracker
 	var smartScheduler *analytics.SmartScheduler
 	if opts.EnableAnalytics {
-		analyticsTracker = analytics.NewTracker(100)
+		analyticsTracker = analytics.NewTracker()
+		st.ExtraPerKey = analytics.BytesPerKey
 		smartScheduler = analytics.NewSmartScheduler()
 		log.Println("Analytics enabled")
 	}
@@ -121,6 +132,8 @@ func New(opts Options) (*Engine, error) {
 		maxWALSize:      opts.MaxWALSize,
 		stopCompaction:  make(chan struct{}),
 		enableAnalytics: opts.EnableAnalytics,
+		maxMemory:       opts.MaxMemory,
+		noEviction:      opts.NoEviction,
 	}
 	engine.lastRateCheckNs.Store(time.Now().UnixNano())
 
@@ -169,6 +182,27 @@ func (e *Engine) recover(syncMode bool) error {
 
 	log.Printf("Recovery complete: %d keys in store (%d expired), %d WAL entries replayed",
 		e.store.Len(), expired, e.wal.Records())
+	return e.applyMemoryLimit()
+}
+
+// applyMemoryLimit removes keys after a start if there are more than fit into
+// the memory limit, because it is lower than before.
+func (e *Engine) applyMemoryLimit() error {
+	excess := e.store.Memory() - e.maxMemory
+	if e.maxMemory == 0 || excess <= 0 {
+		return nil
+	}
+	if e.noEviction {
+		log.Printf("WARNING: the data needs %d bytes more than the memory limit. Writes that add data will fail.", excess)
+		return nil
+	}
+	for excess > 0 {
+		evicted := e.store.Evict(min(excess, 16<<20)) // each record in the log has to fit into memory
+		if err := e.put(evicted); err != nil {
+			return err
+		}
+		excess = e.store.Memory() - e.maxMemory
+	}
 	return nil
 }
 
@@ -207,21 +241,23 @@ func (e *Engine) importLegacy(snap *snapshot.Info) error {
 	return legacy.Archive(e.dir)
 }
 
-// writeSnapshot saves entries as the state before WAL segment seq
+// writeSnapshot saves entries as the state before WAL segment seq. It clears
+// each of them once it is saved. Keys that are deleted or replaced meanwhile
+// would otherwise stay in memory until the whole snapshot is written.
 func (e *Engine) writeSnapshot(seq uint64, entries []store.KeyEntry) error {
 	info := snapshot.Info{WALSeq: seq, Keys: len(entries), CreatedAt: time.Now()}
-	return snapshot.Write(e.dir, info, setOps(entries))
-}
-
-func setOps(entries []store.KeyEntry) iter.Seq[record.Op] {
-	return func(yield func(record.Op) bool) {
-		for _, e := range entries {
-			op := record.Op{Kind: record.Set, Key: e.Key, Value: e.Entry.Value, ExpiresAt: e.Entry.ExpiresAt}
-			if !yield(op) {
+	return snapshot.Write(e.dir, info, func(yield func(record.Op) bool) {
+		for i := range entries {
+			if !yield(setOp(entries[i])) {
 				return
 			}
+			entries[i] = store.KeyEntry{}
 		}
-	}
+	})
+}
+
+func setOp(e store.KeyEntry) record.Op {
+	return record.Op{Kind: record.Set, Key: e.Key, Value: e.Entry.Value, ExpiresAt: e.Entry.ExpiresAt}
 }
 
 // apply replays one recovered operation. It ignores whether keys have expired:
@@ -243,16 +279,74 @@ func (e *Engine) apply(op record.Op) error {
 	return nil
 }
 
-// put logs the full state of a key to the WAL, then applies it to the store.
-// expiresAt is Unix nanoseconds, 0 means no TTL. The caller must hold e.mu, so
-// the two steps are atomic with respect to other writes and compaction.
-func (e *Engine) put(key, value string, expiresAt int64) error {
-	op := record.Op{Kind: record.Set, Key: key, Value: value, ExpiresAt: expiresAt}
-	if err := e.wal.Append(op); err != nil {
+// set stores a value, and removes other keys if there isn't enough memory.
+// expiresAt is Unix nanoseconds, 0 means no TTL. The caller must hold e.mu.
+func (e *Engine) set(key, value string, expiresAt int64) error {
+	return e.setAll(store.KeyEntry{Key: key, Entry: &store.Entry{Value: value, ExpiresAt: expiresAt}})
+}
+
+// setAll stores several entries like set, either all of them or none
+func (e *Engine) setAll(entries ...store.KeyEntry) error {
+	var evicted []store.KeyEntry
+	if e.maxMemory > 0 {
+		var ok bool
+		if evicted, ok = e.store.MakeRoom(entries, e.maxMemory, !e.noEviction); !ok {
+			return ErrOutOfMemory
+		}
+	}
+	if err := e.put(evicted, entries...); err != nil {
 		return err
 	}
-	e.store.SetWithExpiry(key, value, expiresAt)
+	for _, entry := range entries {
+		e.recordWrite(entry.Key)
+	}
 	return nil
+}
+
+// put logs the full state of some keys to the WAL, then applies it to the store.
+// The caller must hold e.mu, so the two steps are atomic with respect to other
+// writes and compaction.
+//
+// Keys that were evicted from the store to make room are deleted in the same
+// record. Otherwise they would come back, with outdated values, after a restart.
+func (e *Engine) put(evicted []store.KeyEntry, entries ...store.KeyEntry) error {
+	ops := e.ops[:0]
+	for _, entry := range evicted {
+		ops = append(ops, record.Op{Kind: record.Delete, Key: entry.Key})
+	}
+	for _, entry := range entries {
+		ops = append(ops, setOp(entry))
+	}
+	err := e.wal.Append(ops...)
+	clear(ops) // don't keep the values in memory
+	if cap(ops) <= maxRetainedOps {
+		e.ops = ops
+	}
+	if err != nil {
+		e.store.SetMany(evicted)
+		return err
+	}
+
+	e.store.SetMany(entries)
+	if len(evicted) > 0 {
+		if e.evicted.Add(int64(len(evicted))) == int64(len(evicted)) {
+			log.Printf("Memory limit of %d bytes reached. The least recently used keys are removed to make room.", e.maxMemory)
+		}
+		e.forget(evicted)
+	}
+	return nil
+}
+
+// maxRetainedOps is the capacity up to which Engine.ops is reused
+const maxRetainedOps = 1024
+
+// forget drops the access statistics of keys that were removed
+func (e *Engine) forget(entries []store.KeyEntry) {
+	if e.analytics != nil {
+		for _, entry := range entries {
+			e.analytics.RemoveKey(entry.Key)
+		}
+	}
 }
 
 // setExpiry logs and applies a new expiration for a key that was just read as
@@ -278,12 +372,10 @@ func expiryAfter(ttl time.Duration) int64 {
 
 // Set stores a key-value pair and writes to WAL. Any existing TTL is removed.
 func (e *Engine) Set(key, value string) error {
-	e.recordWrite(key)
-
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	return e.put(key, value, 0)
+	return e.set(key, value, 0)
 }
 
 // Get retrieves a value by key
@@ -324,33 +416,23 @@ func (e *Engine) GetMany(keys []string) []*store.Entry {
 // SetWithTTL stores a key-value pair with TTL and writes to WAL.
 // The TTL is encoded into the WAL record so it survives restarts and compaction.
 func (e *Engine) SetWithTTL(key, value string, ttl time.Duration) error {
-	e.recordWrite(key)
-
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	return e.put(key, value, expiryAfter(ttl))
+	return e.set(key, value, expiryAfter(ttl))
 }
 
 // SetMany stores the pairs key, value, key, value, ... without TTL. Others see
 // either all of the changes or none, also after a crash.
 func (e *Engine) SetMany(pairs []string) error {
-	ops := make([]record.Op, 0, len(pairs)/2)
 	entries := make([]store.KeyEntry, 0, len(pairs)/2)
 	for i := 0; i+1 < len(pairs); i += 2 {
-		key, value := pairs[i], pairs[i+1]
-		ops = append(ops, record.Op{Kind: record.Set, Key: key, Value: value})
-		entries = append(entries, store.KeyEntry{Key: key, Entry: store.NewEntry(value)})
-		e.recordWrite(key)
+		entries = append(entries, store.KeyEntry{Key: pairs[i], Entry: store.NewEntry(pairs[i+1])})
 	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err := e.wal.Append(ops...); err != nil {
-		return err
-	}
-	e.store.SetMany(entries)
-	return nil
+	return e.setAll(entries...)
 }
 
 // Condition decides whether a change is made, given the current entry of the
@@ -388,10 +470,9 @@ func (e *Engine) SetIf(key, value string, opts SetOptions) (old *store.Entry, st
 	if opts.KeepTTL && old != nil {
 		expiresAt = old.ExpiresAt
 	}
-	if err := e.put(key, value, expiresAt); err != nil {
+	if err := e.set(key, value, expiresAt); err != nil {
 		return old, false, err
 	}
-	e.recordWrite(key)
 	return old, true, nil
 }
 
@@ -421,8 +502,6 @@ func (e *Engine) ExpireAt(key string, expiresAt int64) (bool, error) {
 // new value. Missing keys are treated as 0. Non-integer values return an error.
 // An existing TTL is kept.
 func (e *Engine) IncrBy(key string, delta int64) (int64, error) {
-	e.recordWrite(key)
-
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -439,7 +518,7 @@ func (e *Engine) IncrBy(key string, delta int64) (int64, error) {
 		return 0, errors.New("increment or decrement would overflow")
 	}
 
-	if err := e.put(key, strconv.FormatInt(newVal, 10), expiresAt); err != nil {
+	if err := e.set(key, strconv.FormatInt(newVal, 10), expiresAt); err != nil {
 		return 0, err
 	}
 	return newVal, nil
@@ -448,8 +527,6 @@ func (e *Engine) IncrBy(key string, delta int64) (int64, error) {
 // Append atomically appends suffix to the value at key and returns the new
 // total length. Missing keys start from "". An existing TTL is kept.
 func (e *Engine) Append(key, suffix string) (int, error) {
-	e.recordWrite(key)
-
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -459,7 +536,7 @@ func (e *Engine) Append(key, suffix string) (int, error) {
 	}
 	newVal := current + suffix
 
-	if err := e.put(key, newVal, expiresAt); err != nil {
+	if err := e.set(key, newVal, expiresAt); err != nil {
 		return 0, err
 	}
 	return len(newVal), nil
@@ -584,6 +661,18 @@ func (e *Engine) Clear() error {
 // Len returns the number of keys in the store
 func (e *Engine) Len() int {
 	return e.store.Len()
+}
+
+// MemoryStats describes the memory of keys and values
+type MemoryStats struct {
+	Used    int64 // estimate, in bytes
+	Limit   int64 // 0 means unlimited
+	Evicted int64 // keys removed since the start to stay below the limit
+}
+
+// Memory returns how much memory keys and values use
+func (e *Engine) Memory() MemoryStats {
+	return MemoryStats{Used: e.store.Memory(), Limit: e.maxMemory, Evicted: e.evicted.Load()}
 }
 
 // Sync forces a sync of the WAL to disk

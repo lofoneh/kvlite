@@ -261,3 +261,34 @@ func TestAddress_IPv6(t *testing.T) {
 		t.Errorf("got %s, want [::1]:6380", got)
 	}
 }
+
+func TestMemoryLimit(t *testing.T) {
+	for value, want := range map[string]int64{
+		"": 0, "0": 0, "1048576": 1 << 20, "2048kb": 2 << 20, "512mb": 512 << 20, "512MB": 512 << 20, " 2 gb ": 2 << 30,
+		// -1 means an error
+		"100": -1, "1023kb": -1, "512": -1, "-5mb": -1, "mb": -1, "1.5gb": -1, "10tb": -1, "512m": -1, "lots": -1, "9999999999999gb": -1,
+	} {
+		cfg := &Config{MaxMemory: value}
+		got, err := cfg.MemoryLimit()
+		if want < 0 {
+			if err == nil || cfg.Validate() == nil {
+				t.Errorf("%q = %d, want an error", value, got)
+			}
+		} else if got != want || err != nil || cfg.Validate() != nil {
+			t.Errorf("%q = %d, %v; want %d", value, got, err, want)
+		}
+	}
+}
+
+func TestEvictionPolicy(t *testing.T) {
+	t.Setenv("KVLITE_MAX_MEMORY", "64mb")
+	t.Setenv("KVLITE_EVICTION_POLICY", "noeviction")
+	cfg := LoadFromEnv()
+	if cfg.MaxMemory != "64mb" || cfg.EvictionPolicy != EvictNothing || cfg.Validate() != nil {
+		t.Errorf("got %+v", cfg)
+	}
+	cfg.EvictionPolicy = "volatile-lru"
+	if cfg.Validate() == nil {
+		t.Error("an unknown policy was accepted")
+	}
+}

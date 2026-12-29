@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Memory limit**, with `--max-memory` or `KVLITE_MAX_MEMORY`. When it is reached,
+  kvlite removes keys that haven't been used for a long time, or refuses writes
+  with `--eviction-policy noeviction`
+- `INFO`, `STATS` and `CONFIG GET` show the memory in use, the limit, and how many
+  keys were removed
+
+### Changed
+- Access statistics need much less memory: about 100 bytes per key, instead of up to
+  4 KB for keys that are used often
+- Compaction frees keys that were deleted or replaced while it runs earlier
+- Memory is freed after deleting many keys
+
+---
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

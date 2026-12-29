@@ -8,22 +8,8 @@ import (
 	"time"
 )
 
-func TestNewTracker(t *testing.T) {
-	// Test default history size
-	tracker := NewTracker(0)
-	if tracker.maxHistorySize != 100 {
-		t.Errorf("Expected default maxHistorySize 100, got %d", tracker.maxHistorySize)
-	}
-
-	// Test custom history size
-	tracker = NewTracker(50)
-	if tracker.maxHistorySize != 50 {
-		t.Errorf("Expected maxHistorySize 50, got %d", tracker.maxHistorySize)
-	}
-}
-
 func TestRecordRead(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	// Record reads
 	tracker.RecordRead("key1")
@@ -48,7 +34,7 @@ func TestRecordRead(t *testing.T) {
 }
 
 func TestRecordWrite(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	// Record writes
 	tracker.RecordWrite("key1")
@@ -68,7 +54,7 @@ func TestRecordWrite(t *testing.T) {
 }
 
 func TestGetStats_NonExistentKey(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	stats := tracker.GetStats("nonexistent")
 	if stats != nil {
@@ -77,7 +63,7 @@ func TestGetStats_NonExistentKey(t *testing.T) {
 }
 
 func TestGetStats_ReturnsCopy(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 	tracker.RecordRead("key1")
 
 	stats1 := tracker.GetStats("key1")
@@ -92,22 +78,8 @@ func TestGetStats_ReturnsCopy(t *testing.T) {
 	}
 }
 
-func TestCircularBuffer(t *testing.T) {
-	tracker := NewTracker(5) // Small buffer
-
-	// Record more accesses than buffer size
-	for range 10 {
-		tracker.RecordRead("key1")
-	}
-
-	stats := tracker.GetStats("key1")
-	if len(stats.AccessHistory) != 5 {
-		t.Errorf("Expected 5 entries in history (buffer size), got %d", len(stats.AccessHistory))
-	}
-}
-
 func TestGetHotKeys(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	// Create keys with different access counts
 	for range 50 {
@@ -135,7 +107,7 @@ func TestGetHotKeys(t *testing.T) {
 }
 
 func TestGetHotKeys_MoreRequestedThanAvailable(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 	tracker.RecordRead("key1")
 	tracker.RecordRead("key2")
 
@@ -146,7 +118,7 @@ func TestGetHotKeys_MoreRequestedThanAvailable(t *testing.T) {
 }
 
 func TestGetHotKeys_EmptyTracker(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	hotKeys := tracker.GetHotKeys(5)
 	if len(hotKeys) != 0 {
@@ -155,7 +127,7 @@ func TestGetHotKeys_EmptyTracker(t *testing.T) {
 }
 
 func TestGetColdKeys(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	// Record an access
 	tracker.RecordRead("old_key")
@@ -182,7 +154,7 @@ func TestGetColdKeys(t *testing.T) {
 }
 
 func TestGetReadWriteRatio(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	// Test non-existent key
 	ratio, reads, writes := tracker.GetReadWriteRatio("nonexistent")
@@ -213,7 +185,7 @@ func TestGetReadWriteRatio(t *testing.T) {
 }
 
 func TestSuggestTTL(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	// Test non-existent key
 	ttl := tracker.SuggestTTL("nonexistent")
@@ -243,7 +215,7 @@ func TestSuggestTTL(t *testing.T) {
 }
 
 func TestDetectAnomalies_EmptyTracker(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	anomalies := tracker.DetectAnomalies()
 	if len(anomalies) != 0 {
@@ -252,7 +224,7 @@ func TestDetectAnomalies_EmptyTracker(t *testing.T) {
 }
 
 func TestDetectAnomalies(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	// Create normal keys with similar access patterns
 	for range 10 {
@@ -275,7 +247,7 @@ func TestDetectAnomalies(t *testing.T) {
 }
 
 func TestGetGlobalStats(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	// Record some operations
 	for range 10 {
@@ -302,7 +274,7 @@ func TestGetGlobalStats(t *testing.T) {
 }
 
 func TestGetGlobalStats_NoWrites(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 	tracker.RecordRead("key1")
 
 	stats := tracker.GetGlobalStats()
@@ -312,7 +284,7 @@ func TestGetGlobalStats_NoWrites(t *testing.T) {
 }
 
 func TestReset(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	// Add some data
 	tracker.RecordRead("key1")
@@ -332,7 +304,7 @@ func TestReset(t *testing.T) {
 }
 
 func TestRemoveKey(t *testing.T) {
-	tracker := NewTracker(10)
+	tracker := NewTracker()
 
 	tracker.RecordRead("key1")
 	tracker.RecordRead("key2")
@@ -348,7 +320,7 @@ func TestRemoveKey(t *testing.T) {
 }
 
 func TestConcurrentAccess(t *testing.T) {
-	tracker := NewTracker(100)
+	tracker := NewTracker()
 	var wg sync.WaitGroup
 
 	// Spawn multiple goroutines reading and writing
@@ -385,7 +357,7 @@ func TestConcurrentAccess(t *testing.T) {
 }
 
 func BenchmarkRecordRead(b *testing.B) {
-	tracker := NewTracker(100)
+	tracker := NewTracker()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		tracker.RecordRead("benchmark_key")
@@ -393,7 +365,7 @@ func BenchmarkRecordRead(b *testing.B) {
 }
 
 func BenchmarkRecordWrite(b *testing.B) {
-	tracker := NewTracker(100)
+	tracker := NewTracker()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		tracker.RecordWrite("benchmark_key")
@@ -401,7 +373,7 @@ func BenchmarkRecordWrite(b *testing.B) {
 }
 
 func BenchmarkGetHotKeys(b *testing.B) {
-	tracker := NewTracker(100)
+	tracker := NewTracker()
 	// Setup: create many keys
 	for i := range 1000 {
 		for range 10 {
@@ -416,7 +388,7 @@ func BenchmarkGetHotKeys(b *testing.B) {
 }
 
 func BenchmarkConcurrentReadWrite(b *testing.B) {
-	tracker := NewTracker(100)
+	tracker := NewTracker()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			tracker.RecordRead("parallel_key")
